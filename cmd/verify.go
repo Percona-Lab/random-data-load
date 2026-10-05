@@ -41,7 +41,7 @@ type VerifyCmd struct {
 
 	MaxCommonVals int     `name:"max-common-vals" help:"Check only the first N most common values of each column from --stat-file. 0 checks them all." default:"5"`
 	Tolerance     float64 `name:"tolerance" help:"How far a generated figure may sit from the reported one before it is called out, as a fraction. 0.05 is 5%." default:"0.05"`
-	Analyze       bool    `name:"analyze" negatable:"" help:"Collect statistics before reading the page and row counts back. A table filled a moment ago carries none, so the catalog would report nothing at all." default:"true"`
+	Analyze       bool    `name:"analyze" negatable:"" help:"Collect statistics before reading the page and row counts back. A table filled a moment ago carries none, so the catalog would report nothing at all. Postgres gets VACUUM ANALYZE, which also sets the visibility map an index-only scan is costed from; mysql gets ANALYZE TABLE." default:"true"`
 	Strict        bool    `name:"strict" help:"Exit non-zero when a figure sits outside --tolerance, so a script can stop on it."`
 	All           bool    `name:"all" help:"Print every figure. By default only the ones outside --tolerance or not measured are, and the rest are counted."`
 }

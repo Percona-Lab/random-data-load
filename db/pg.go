@@ -233,8 +233,13 @@ func (_ Postgres) ValueTimeLayout() string {
 // A table filled a moment ago carries none: relpages stays 0 and reltuples -1
 // until something looks at the table, so a page count read straight after a
 // run says nothing about what was written.
+//
+// VACUUM ANALYZE rather than a bare ANALYZE: an index-only scan is costed from
+// the visibility map, and a freshly loaded table has none until a VACUUM sets
+// it. Without it relallvisible stays 0, the planner prices every index-only
+// scan as if it read the heap, and a reported index-only scan never comes back.
 func (postgres Postgres) Analyze(schema, table string) error {
-	query := "ANALYZE " + postgres.Escape(schema) + "." + postgres.Escape(table)
+	query := "VACUUM ANALYZE " + postgres.Escape(schema) + "." + postgres.Escape(table)
 	log.Debug().Str("query", query).Msg("collecting statistics")
 	_, err := DB.Exec(query)
 	return errors.Wrapf(err, "analyzing %s.%s", schema, table)

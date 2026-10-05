@@ -252,13 +252,15 @@ second run adds to what the first left behind, which is rarely what tuning
 wants. It never touches a table the run does not fill: a foreign key pointing
 in from outside makes it refuse rather than cascade.
 
-The tool does not collect statistics. Nothing above reaches the planner until
-you do:
+"run" does not collect statistics. Nothing above reaches the planner until
+something does. "verify" does it by default, on every table it reads back,
+before reading them:
 
-    VACUUM ANALYZE;                              -- postgres
-    ANALYZE TABLE orders, order_items, products; -- mysql
+    VACUUM ANALYZE orders;  -- what it runs on postgres, table by table
+    ANALYZE TABLE orders;   -- what it runs on mysql, table by table
 
 VACUUM rather than a bare ANALYZE on postgres: an index-only scan needs the
 visibility map, and a freshly loaded table has none however good its
-statistics are.
+statistics are. Run the same by hand before an EXPLAIN that no "verify" has
+preceded.
 `

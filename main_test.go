@@ -979,6 +979,19 @@ func TestRun(t *testing.T) {
 			// no --table and no --query, so the tables come from --rows
 		},
 
+		// verify collects statistics with VACUUM ANALYZE on postgres, not a
+		// bare ANALYZE: only a VACUUM sets the visibility map, and without it
+		// relallvisible stays 0 and no index-only scan is ever costed as one.
+		// 100 rows is below autovacuum's insert threshold, so nothing else
+		// sets it in the meantime.
+		{
+			name:       "fk_uniform",
+			checkQuery: "select bool_and(relallvisible > 0) from pg_class where oid in ('public.t1'::regclass, 'public.t2'::regclass);",
+			engines:    []string{"pg"},
+			cmds:       [][]string{[]string{"--rows=100", "--table=t1"}, []string{"--rows=100", "--table=t2", "--default-relationship=sequential"}},
+			verify:     []string{"--rows=100;t1=100;t2=100"},
+		},
+
 		// A value pinned by hand that the query also filters on. The two used
 		// to be registered separately and drawn independently, so the
 		// selectivity asked for, 0.28, came out at 0.28 + 0.1*(1-0.28).

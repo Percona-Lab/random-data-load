@@ -304,7 +304,7 @@ Rows  (given)
 Not shown: 189 within 0.0500 of their target, 12 with no target, 29 whose two sides measure different things. --all prints every figure.
 ```
 
-Only figures outside `--tolerance` are printed, and `--all` prints every figure. `--strict` exits non-zero when any figure is `OFF`. `verify` runs `ANALYZE` first, unless `--no-analyze` is given.
+Only figures outside `--tolerance` are printed, and `--all` prints every figure. `--strict` exits non-zero when any figure is `OFF`. `verify` collects statistics first, unless `--no-analyze` is given: `VACUUM ANALYZE` on postgres, so the visibility map an index-only scan is costed from is set too, and `ANALYZE TABLE` on MySQL.
 
 ## Skipping fields that are not relevant to the query
 When using --query, `random-data-load` will avoid generating or sampling fields that are not necessary for the query to run.
