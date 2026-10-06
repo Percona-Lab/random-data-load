@@ -1052,6 +1052,27 @@ func TestRun(t *testing.T) {
 			cmds:    [][]string{[]string{"--rows=100000", "--table=t1", "--stat-file=tests/pg/pg_stats.json", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"}},
 			verify:  []string{"--table=t1", "--rows=100000"},
 		},
+		// Decimals keep the range of their type while being written in order:
+		// an exact numeric below 10^(p-s), a double precision and an
+		// unconstrained numeric drawn the way the random path draws them.
+		{
+			name: "correlation_decimal",
+			checkQuery: `select (select count(*) = 50000 and max(price) < 100000000 and min(price) >= 0 and min(ratio) >= 0 and max(score) < 1 from t1)
+				AND (select count(*) = 3 and bool_and(ok) from (select case attname
+					when 'price' then correlation > 0.99
+					when 'ratio' then abs(correlation - 0.6) < 0.05
+					when 'score' then abs(correlation + 0.8) < 0.05
+				end as ok from pg_stats where tablename = 't1' and attname in ('price', 'ratio', 'score')) s);`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--correlation=t1.price=1;t1.ratio=0.6;t1.score=-0.8"}},
+			verify:  []string{"--table=t1", "--rows=50000"},
+		},
+		{
+			name:       "correlation_decimal",
+			checkQuery: "select count(*) = 5000 and max(price) < 100000000 and min(weight) >= 0 from t1;",
+			engines:    []string{"mysql"},
+			cmds:       [][]string{[]string{"--rows=5000", "--table=t1", "--correlation=t1.price=1;t1.ratio=0.5;t1.weight=0.9"}},
+		},
 		{
 			name:      "correlation_fk",
 			engines:   []string{"pg"},

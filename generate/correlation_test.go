@@ -1,9 +1,12 @@
 package generate
 
 import (
+	"database/sql"
 	"math"
 	"math/rand"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,8 +60,16 @@ func fillColumn(t *testing.T, c *correlatedColumn, bulk int) []float64 {
 				keys = append(keys, float64(v.value))
 			case *RandomDate:
 				keys = append(keys, float64(v.value.Unix()))
+			case *RandomDecimal:
+				f, err := strconv.ParseFloat(v.text, 64)
+				if err != nil {
+					t.Fatalf("decimal %q does not read back: %v", v.text, err)
+				}
+				keys = append(keys, f)
 			case *RandomString:
-				keys = append(keys, 0)
+				// a common value, quoted as the random path injects it
+				f, _ := strconv.ParseFloat(strings.Trim(v.value, "'"), 64)
+				keys = append(keys, f)
 			default:
 				t.Fatalf("unexpected value %T", row.Elem)
 			}
@@ -236,5 +247,124 @@ func TestEncodeIdentifierSortsAsItsPosition(t *testing.T) {
 			t.Fatalf("%q at %d does not sort after %q", s, i, previous)
 		}
 		previous = s
+	}
+}
+
+func newDecimalTestColumn(t *testing.T, dataType string, precision, scale sql.NullInt64, target float64, rows int64, freq frequency.Frequency) *correlatedColumn {
+	t.Helper()
+	minTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxTime := minTime.AddDate(1, 0, 0)
+	field := db.Field{ColumnName: "c", DataType: dataType, NumericPrecision: precision, NumericScale: scale}
+	c, err := newCorrelatedColumn(&db.Table{Schema: "public", Name: "t"}, field, target, rows, freq, 0, &minTime, &maxTime, 255)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func valid(n int64) sql.NullInt64 { return sql.NullInt64{Int64: n, Valid: true} }
+
+func TestCorrelatedDecimalReachesItsTarget(t *testing.T) {
+	cases := []struct {
+		name             string
+		dataType         string
+		precision, scale sql.NullInt64
+		target           float64
+		freq             frequency.Frequency
+	}{
+		{"numeric(10,2) in order", "decimal", valid(10), valid(2), 1, frequency.Frequency{}},
+		{"numeric(10,2) halfway", "decimal", valid(10), valid(2), 0.5, frequency.Frequency{}},
+		{"numeric(4,0) descending", "decimal", valid(4), valid(0), -0.8, frequency.Frequency{}},
+		{"numeric(10,2) around a common value", "decimal", valid(10), valid(2), 0.9, frequency.Frequency{IndexValues: []string{"9.99"}, IndexFrequencies: []float64{0.3}}},
+		{"double precision", "double", valid(53), sql.NullInt64{}, 0.9, frequency.Frequency{}},
+		{"mysql float", "float", valid(12), sql.NullInt64{}, 0.7, frequency.Frequency{}},
+		{"unconstrained numeric", "decimal", sql.NullInt64{}, sql.NullInt64{}, 0.95, frequency.Frequency{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDecimalTestColumn(t, tc.dataType, tc.precision, tc.scale, tc.target, 50000, tc.freq)
+			keys := fillColumn(t, c, 1000)
+			got := PostgresCorrelation(keys)
+			t.Logf("correlation %.4f, asked for %.4f, ordered share %.4f", got, tc.target, c.orderedTied)
+			if math.Abs(got-tc.target) > 0.03 {
+				t.Errorf("correlation %.4f, asked for %.4f", got, tc.target)
+			}
+		})
+	}
+}
+
+// Written in order, a float keeps the distribution the random path draws it
+// from: lopsided towards 0, and exactly 0 on one row in precision.
+func TestCorrelatedFloatKeepsItsDistribution(t *testing.T) {
+	const rows = 100000
+	c := newDecimalTestColumn(t, "double", valid(53), sql.NullInt64{}, 1, rows, frequency.Frequency{})
+	ordered := fillColumn(t, c, 1000)
+
+	random := make([]float64, rows)
+	for i := range random {
+		f, _ := strconv.ParseFloat(NewRandomDecimal(valid(53), sql.NullInt64{}).text, 64)
+		random[i] = f
+	}
+
+	zeros := func(values []float64) float64 {
+		n := 0
+		for _, v := range values {
+			if v == 0 {
+				n++
+			}
+		}
+		return float64(n) / float64(len(values))
+	}
+	quantile := func(values []float64, q float64) float64 {
+		sorted := slices.Clone(values)
+		slices.Sort(sorted)
+		return sorted[int(q*float64(len(sorted)-1))]
+	}
+
+	if got, want := zeros(ordered), zeros(random); math.Abs(got-want) > 0.005 {
+		t.Errorf("exactly 0 on %.4f of the rows, the random path has %.4f", got, want)
+	}
+	for _, q := range []float64{0.25, 0.5, 0.9} {
+		got, want := quantile(ordered, q), quantile(random, q)
+		if math.Abs(got-want) > 0.05*max(want, 1) {
+			t.Errorf("quantile %.2f at %.3f, the random path has %.3f", q, got, want)
+		}
+	}
+}
+
+// Cut down rather than rounded: the top of a numeric(5,2) is 999.99, and a
+// value rounded up to 1000.00 would be refused.
+func TestCorrelatedDecimalStaysInRange(t *testing.T) {
+	c := newDecimalTestColumn(t, "decimal", valid(5), valid(2), 1, 1000, frequency.Frequency{})
+	for _, u := range []float64{0, 0.5, math.Nextafter(1, 0)} {
+		got := c.render(u, 0).String()
+		f, err := strconv.ParseFloat(got, 64)
+		if err != nil || f < 0 || f > 999.99 || !strings.Contains(got, ".") || len(got[strings.Index(got, ".")+1:]) != 2 {
+			t.Errorf("u=%g wrote %q, outside of numeric(5,2)", u, got)
+		}
+	}
+	if got := c.render(math.Nextafter(1, 0), 0).String(); got != "999.99" {
+		t.Errorf("the top of the range is %q, want 999.99", got)
+	}
+}
+
+// The common value is written as it was given, and keeps its share.
+func TestCorrelatedDecimalKeepsCommonValues(t *testing.T) {
+	c := newDecimalTestColumn(t, "decimal", valid(10), valid(2), 1, 20000, frequency.Frequency{IndexValues: []string{"9.99"}, IndexFrequencies: []float64{0.4}})
+	common := 0
+	for written := 0; written < 20000; written += 1000 {
+		bulk := make([]*GetterWrapper, 1000)
+		for i := range bulk {
+			bulk[i] = &GetterWrapper{}
+		}
+		c.fill(bulk, 0, false)()
+		for _, row := range bulk {
+			if v, ok := row.Elem.(*RandomString); ok && v.value == "9.99" {
+				common++
+			}
+		}
+	}
+	if got := float64(common) / 20000; math.Abs(got-0.4) > 0.01 {
+		t.Errorf("9.99 on %.3f of the rows, want 0.4", got)
 	}
 }

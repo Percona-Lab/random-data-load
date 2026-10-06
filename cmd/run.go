@@ -45,7 +45,7 @@ type RunCmd struct {
 	QueryParamsFreq   float64                                 `name:"query-param-freq" help:"Insert the --query's literals on this fraction of the rows, so it returns something. Off by default." default:"0"`
 	TargetBytesPerRow generate.PerTableFloat                  `name:"target-bytes-per-row" help:"Aim a table at an average row width in bytes, the plan's \"width=\": --target-bytes-per-row=\"97;order_items=24\"" default:""`
 	TargetRelpages    generate.PerTableFloat                  `name:"target-relpages" help:"Aim a table at a page count, what a sequential scan is costed from: --target-relpages=\"orders=8045\". Postgres only." default:""`
-	Correlation       generate.PerTableFloat                  `name:"correlation" placeholder:"table.column=R" help:"How closely a column follows the table's physical order, pg_stats.correlation, -1 to 1. It sets an index scan's cost: --correlation=\"orders.created_at=0.98\". Integers, timestamps and text." default:""`
+	Correlation       generate.PerTableFloat                  `name:"correlation" placeholder:"table.column=R" help:"How closely a column follows the table's physical order, pg_stats.correlation, -1 to 1. It sets an index scan's cost: --correlation=\"orders.created_at=0.98\". Integers, decimals, timestamps and text." default:""`
 
 	SelfFKRoots generate.PerTableFloat `name:"self-fk-roots" placeholder:"F|table=F" help:"Share of a self-referencing table's rows that are roots, with a NULL parent. Defaults to --stat-file's null_frac, else 0.5: --self-fk-roots=\"categories=0.02\""`
 	SelfFKDepth generate.PerTableInt   `name:"self-fk-depth" placeholder:"N|table=N" help:"Levels of a self-referencing table's tree, roots included, each pointing at the one before. Defaults to 2: --self-fk-depth=\"employees=6\""`
@@ -712,7 +712,7 @@ func (cmd *RunCmd) checkCorrelations(tables []*db.Table) error {
 		case table.IsFieldInAnyConstraints(field):
 			return errors.Errorf("--correlation names %s.%s, which is a foreign key: its values are sampled from the parent rather than generated, and a foreign key's correlation is not reproduced yet", table.Name, field.ColumnName)
 		case !generate.CorrelatedTypeSupported(field.DataType):
-			return errors.Errorf("--correlation names %s.%s, a %s: a correlation is only reproduced on integers, timestamps and text", table.Name, field.ColumnName, field.DataType)
+			return errors.Errorf("--correlation names %s.%s, a %s: a correlation is only reproduced on integers, decimals, timestamps and text", table.Name, field.ColumnName, field.DataType)
 		case !slices.ContainsFunc(table.FieldsToGenerate(), func(f db.Field) bool { return f.ColumnName == field.ColumnName }):
 			if field.Skip {
 				return errors.Errorf("--correlation names %s.%s, which this run leaves out because the --query does not read it. Add --no-skip-fields to generate it", table.Name, field.ColumnName)

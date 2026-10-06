@@ -159,8 +159,8 @@ cost twenty times more at 0 than at 1, and every generated column comes out at
 column: --correlation="orders.created_at=0.98;orders.reference=0.4". That share
 of the rows takes the value its position calls for, the others a random one,
 so the column keeps the distribution it was given -- its common values
-included. Integers, timestamps and text; not foreign keys yet, and the MySQL
-optimizer reads no correlation at all.
+included. Integers, decimals and floats, timestamps and text; not foreign keys
+yet, and the MySQL optimizer reads no correlation at all.
 
 
 How a key fans out

@@ -1,0 +1,6 @@
+CREATE TABLE t1 (
+	id serial primary key,
+	price numeric(10,2) not null,
+	ratio double precision not null,
+	score numeric not null
+);

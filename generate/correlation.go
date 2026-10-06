@@ -1,6 +1,8 @@
 package generate
 
 import (
+	"database/sql"
+	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -69,8 +71,9 @@ type correlatedKind int
 const (
 	correlatedInt correlatedKind = iota
 	correlatedTime
-	correlatedID   // a free identifier, the order written into its first characters
-	correlatedPool // a value of a recognisable shape, drawn from a sorted pool
+	correlatedID      // a free identifier, the order written into its first characters
+	correlatedPool    // a value of a recognisable shape, drawn from a sorted pool
+	correlatedDecimal // an exact numeric, or a float drawn as the random path draws one
 )
 
 // correlationPiece is one stretch of a column's distribution, in the order the
@@ -81,7 +84,33 @@ type correlationPiece struct {
 	atom   bool
 	common bool    // an atom given its frequency, never padded to a width
 	value  string  // an atom's value, as it is written into the INSERT
-	lo, hi float64 // integers and timestamps: the values; identifiers: [0, 1)
+	lo, hi float64 // integers, timestamps and decimals: the values; identifiers: [0, 1)
+
+	// plo and phi are the share of the base distribution sorting below lo and
+	// below hi, which a range is read back through.
+	plo, phi float64
+}
+
+// correlationBase is the distribution a column's values are drawn from outside
+// of its common values, the one its random path draws from: a range for most
+// types, something lopsided for a float.
+type correlationBase interface {
+	bounds() (lo, hi float64)
+	cdf(x float64) float64      // the share of the base below x
+	quantile(p float64) float64 // the value below which a share p of the base lies
+}
+
+// uniformBase spreads values evenly over [lo, hi).
+type uniformBase struct{ lo, hi float64 }
+
+func (b uniformBase) bounds() (float64, float64) { return b.lo, b.hi }
+
+func (b uniformBase) cdf(x float64) float64 {
+	return min(max((x-b.lo)/(b.hi-b.lo), 0), 1)
+}
+
+func (b uniformBase) quantile(p float64) float64 {
+	return b.lo + p*(b.hi-b.lo)
 }
 
 type correlatedColumn struct {
@@ -111,8 +140,16 @@ type correlatedColumn struct {
 	orderedTied     float64
 	orderedDistinct float64
 
+	base correlationBase
+
 	idWidth int
 	perm    *feistel
+
+	// decimalScale is how many digits an exact numeric keeps after the point,
+	// and -1 for a float, written with six as the random path writes it.
+	// decimalRange is where an exact numeric's integer part stops.
+	decimalScale int64
+	decimalRange float64
 
 	// Where the next bulk starts, advanced only once a bulk is written, so a
 	// retried bulk is given the same positions again.
@@ -150,6 +187,7 @@ func correlatedColumnFor(table *db.Table, field db.Field, target float64, total 
 func CorrelatedTypeSupported(dataType string) bool {
 	switch dataType {
 	case "smallint", "mediumint", "int", "integer", "bigint",
+		"float", "double", "decimal", "numeric",
 		"date", "datetime", "timestamp",
 		"char", "varchar", "text", "tinytext", "mediumtext", "longtext":
 		return true
@@ -170,6 +208,7 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 		unique: table.IsInAUniqueKey(field),
 
 		nullShare: nullShare,
+		base:      uniformBase{0, 1},
 	}
 
 	c.maxLength = maxTextSize
@@ -197,7 +236,8 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 		if m, ok := maxValues[field.DataType]; ok {
 			hi = float64(m)
 		}
-		c.pieces = c.numericPieces(0, hi, atoms, func(v string) (float64, error) {
+		c.base = uniformBase{0, hi}
+		c.pieces = c.numericPieces(atoms, func(v string) (float64, error) {
 			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 			return float64(n), err
 		})
@@ -208,7 +248,8 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 	case "date", "datetime", "timestamp":
 		c.kind = correlatedTime
 		lo, hi := float64(minTime.Unix()), float64(maxTime.Unix()+1)
-		c.pieces = c.numericPieces(lo, hi, atoms, func(v string) (float64, error) {
+		c.base = uniformBase{lo, hi}
+		c.pieces = c.numericPieces(atoms, func(v string) (float64, error) {
 			t, err := parseCorrelatedTime(v)
 			return float64(t.Unix()), err
 		})
@@ -216,6 +257,12 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 			log.Warn().Str("table", table.Name).Str("column", field.ColumnName).Int64("rows", total).
 				Msgf("--min-generated-time and --max-generated-time are %.0f seconds apart, fewer than the %d a unique column needs to be written in order without repeating", hi-lo, 2*total)
 		}
+	case "float", "double", "decimal", "numeric":
+		c.kind = correlatedDecimal
+		atoms = c.setDecimalBase(field.NumericPrecision, field.NumericScale, atoms)
+		c.pieces = c.numericPieces(atoms, func(v string) (float64, error) {
+			return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		})
 	case "char", "varchar", "text", "tinytext", "mediumtext", "longtext":
 		fn, isID := stringFaker(field.ColumnName, c.unique, c.maxLength)
 		if isID {
@@ -227,7 +274,7 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 			c.pieces, err = c.poolPieces(fn, atoms)
 		}
 	default:
-		return nil, errors.Errorf("%s.%s is a %s, and a correlation is only reproduced on integers, timestamps and text", table.Name, field.ColumnName, field.DataType)
+		return nil, errors.Errorf("%s.%s is a %s, and a correlation is only reproduced on integers, decimals, timestamps and text", table.Name, field.ColumnName, field.DataType)
 	}
 	if err != nil {
 		return nil, err
@@ -255,10 +302,10 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 	return c, nil
 }
 
-// numericPieces lays the common values of an integer or a timestamp column
-// out along its range, each holding its share of the rows, with the rest of
-// the range splitting what is left between the gaps they leave.
-func (c *correlatedColumn) numericPieces(lo, hi float64, atoms []correlationPiece, parse func(string) (float64, error)) []correlationPiece {
+// numericPieces lays the common values of a numeric or a timestamp column out
+// along its range, each holding its share of the rows, with the rest of the
+// range splitting what is left between the gaps they leave.
+func (c *correlatedColumn) numericPieces(atoms []correlationPiece, parse func(string) (float64, error)) []correlationPiece {
 	placed := []correlationPiece{}
 	for _, atom := range atoms {
 		v, err := parse(atom.value)
@@ -270,12 +317,13 @@ func (c *correlatedColumn) numericPieces(lo, hi float64, atoms []correlationPiec
 		atom.lo, atom.hi = v, v
 		placed = append(placed, atom)
 	}
-	return spreadAround(lo, hi, placed)
+	return spreadAround(c.base, placed)
 }
 
 // spreadAround sorts the atoms by position and fills the gaps between them
 // with ranges of the base, each weighted by how much of the base it covers.
-func spreadAround(lo, hi float64, atoms []correlationPiece) []correlationPiece {
+func spreadAround(base correlationBase, atoms []correlationPiece) []correlationPiece {
+	lo, hi := base.bounds()
 	slices.SortFunc(atoms, func(a, b correlationPiece) int {
 		switch {
 		case a.lo < b.lo:
@@ -295,7 +343,8 @@ func spreadAround(lo, hi float64, atoms []correlationPiece) []correlationPiece {
 	pieces := []correlationPiece{}
 	span := func(from, to float64) {
 		if to > from && rest > 0 {
-			pieces = append(pieces, correlationPiece{lo: from, hi: to, weight: rest * (to - from) / (hi - lo)})
+			plo, phi := base.cdf(from), base.cdf(to)
+			pieces = append(pieces, correlationPiece{lo: from, hi: to, plo: plo, phi: phi, weight: rest * (phi - plo)})
 		}
 	}
 	cursor := lo
@@ -335,7 +384,7 @@ func (c *correlatedColumn) identifierWidth() int {
 // each value takes the place between the two teeth it landed between.
 func (c *correlatedColumn) identifierPieces(atoms []correlationPiece) ([]correlationPiece, error) {
 	if len(atoms) == 0 {
-		return []correlationPiece{{lo: 0, hi: 1, weight: 1}}, nil
+		return spreadAround(c.base, nil), nil
 	}
 
 	markers := map[string]float64{}
@@ -379,7 +428,7 @@ func (c *correlatedColumn) identifierPieces(atoms []correlationPiece) ([]correla
 		a.value = db.EscapeValue(a.value)
 		placed = append(placed, a)
 	}
-	return spreadAround(0, 1, placed), nil
+	return spreadAround(c.base, placed), nil
 }
 
 // poolPieces draws the values a column of a recognisable shape is filled with,
@@ -451,7 +500,7 @@ func (c *correlatedColumn) normalize() {
 		}
 	}
 	if len(pieces) == 0 {
-		pieces = []correlationPiece{{lo: 0, hi: 1, weight: 1}}
+		pieces = spreadAround(c.base, nil)
 		total = 1
 	}
 	c.pieces = pieces
@@ -640,7 +689,7 @@ func (c *correlatedColumn) render(u float64, padTo int64) Getter {
 	if p.weight > 0 {
 		frac = min(max((u-c.starts[i])/p.weight, 0), math.Nextafter(1, 0))
 	}
-	x := p.lo + frac*(p.hi-p.lo)
+	x := c.base.quantile(p.plo + frac*(p.phi-p.plo))
 
 	switch c.kind {
 	case correlatedInt:
@@ -655,6 +704,16 @@ func (c *correlatedColumn) render(u float64, padTo int64) Getter {
 			return &RandomInt{math.MaxInt64 - 1}
 		}
 		return &RandomInt{int64(v)}
+
+	case correlatedDecimal:
+		if p.atom && p.common {
+			// written as it was given, the way the random path injects it
+			return &RandomString{db.EscapeValue(p.value)}
+		}
+		if p.atom {
+			x = p.lo
+		}
+		return &RandomDecimal{c.formatDecimal(x)}
 
 	case correlatedTime:
 		// In UTC, where no hour is ever lived twice: written in local time, the
@@ -682,6 +741,117 @@ func (c *correlatedColumn) render(u float64, padTo int64) Getter {
 		// it would break their ties at random.
 		return &RandomString{c.pad(p.value, encodeFine(frac), padTo)}
 	}
+}
+
+// setDecimalBase picks the distribution NewRandomDecimal draws this column
+// from, so that writing it in order moves none of its values.
+//
+// An exact numeric(p,s) is drawn evenly over [0, 10^(p-s)). A float, a double
+// or a numeric declared without a precision is drawn as a uniform times a
+// whole number below its binary precision: lopsided towards 0, and exactly 0
+// whenever that number is, which is an atom of its own holding a share of the
+// rows the common values leave.
+func (c *correlatedColumn) setDecimalBase(precision, scale sql.NullInt64, atoms []correlationPiece) []correlationPiece {
+	if precision.Valid && scale.Valid && precision.Int64 > 0 {
+		c.decimalScale = max(scale.Int64, 0)
+		c.decimalRange = 1
+		if integerDigits := precision.Int64 - c.decimalScale; integerDigits > 0 {
+			c.decimalRange = float64(pow10(integerDigits))
+		}
+		c.base = uniformBase{0, c.decimalRange}
+		if c.unique && c.decimalRange*float64(pow10(c.decimalScale)) < 2*float64(c.total) {
+			log.Warn().Str("table", c.table).Str("column", c.field.ColumnName).Int64("rows", c.total).
+				Msgf("numeric(%d,%d) holds fewer than the %d values a unique column needs to be written in order without repeating", precision.Int64, scale.Int64, 2*c.total)
+		}
+		return atoms
+	}
+
+	c.decimalScale = -1
+	if c.unique {
+		log.Warn().Str("table", c.table).Str("column", c.field.ColumnName).
+			Msg("a float written with six decimals can repeat, unique key or not, written in order or not")
+	}
+	if !precision.Valid || precision.Int64 <= 0 {
+		c.base = uniformBase{0, 1}
+		return atoms
+	}
+
+	common := 0.0
+	for _, a := range atoms {
+		common += a.weight
+	}
+	multipliers := precision.Int64
+	zero := correlationPiece{atom: true, value: "0", weight: max(0, 1-common) / float64(multipliers)}
+	if multipliers > 1 {
+		c.base = newProductBase(multipliers - 1)
+	}
+	return append(atoms, zero)
+}
+
+// formatDecimal writes a value as NewRandomDecimal would, so that it is one
+// the column accepts: its integer part below the range, as many digits after
+// the point as the scale keeps, and both cut down rather than rounded up past
+// what the column holds. Cutting is monotonic, so the order survives it.
+func (c *correlatedColumn) formatDecimal(x float64) string {
+	if c.decimalScale < 0 {
+		return strconv.FormatFloat(max(x, 0), 'f', 6, 64)
+	}
+	integerPart := min(max(math.Floor(x), 0), c.decimalRange-1)
+	if c.decimalScale == 0 {
+		return strconv.FormatInt(int64(integerPart), 10)
+	}
+	digits := min(c.decimalScale, maxDecimalDigits)
+	fraction := int64(math.Floor(min(max(x-integerPart, 0), 1) * float64(pow10(digits))))
+	fraction = min(max(fraction, 0), pow10(digits)-1)
+	return fmt.Sprintf("%d.%0*d", int64(integerPart), digits, fraction)
+}
+
+// productBase is U*K, U uniform over [0, 1) and K a whole number drawn evenly
+// from 1 to k, which is how a float column is drawn once K = 0 is taken out.
+// Its share below x is the average of min(1, x/j) over j; its quantiles have no
+// closed form, so they are tabulated once and read back by interpolation.
+type productBase struct {
+	k     float64
+	table []float64
+}
+
+const productBaseSteps = 4096
+
+func newProductBase(k int64) *productBase {
+	b := &productBase{k: float64(k), table: make([]float64, productBaseSteps+1)}
+	for i := range b.table {
+		target := float64(i) / productBaseSteps
+		lo, hi := 0.0, b.k
+		for range 60 {
+			mid := (lo + hi) / 2
+			if b.cdf(mid) < target {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		b.table[i] = (lo + hi) / 2
+	}
+	return b
+}
+
+func (b *productBase) bounds() (float64, float64) { return 0, b.k }
+
+func (b *productBase) cdf(x float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	sum := 0.0
+	for j := 1.0; j <= b.k; j++ {
+		sum += min(1, x/j)
+	}
+	return sum / b.k
+}
+
+func (b *productBase) quantile(p float64) float64 {
+	at := min(max(p, 0), 1) * productBaseSteps
+	i := min(int(at), productBaseSteps-1)
+	return b.table[i] + (at-float64(i))*(b.table[i+1]-b.table[i])
 }
 
 // pad writes a value out to a length, as NewFilledString does, starting the

@@ -172,7 +172,7 @@ Common options:
 |--values-freq-map|Inject arbitrary values at fixed frequencies. The format is "--values-freq-map=t1.c1=val1:0.75,val2:0.23;t1.c2=10:0.99" so that val1 will be on 75% of rows and val2 on 23% for column c1|
 |--query-param-freq|Insert the literals the `--query` compares a column to, on this fraction of the rows, so the query returns something. Defaults to 0: it is a selectivity nobody measured, so it is only applied when asked for, and it then overrides anything `--stat-file` says about those values. The run names the predicates nothing will match|
 |--stat-file|Scan a column statistics export and reuse its null_frac, most_common_vals and most_common_freqs instead of setting --null-freq and --values-freq-map by hand, and its avg_width instead of setting --target-bytes-per-row. Use the `export-stat` subcommand to get the command producing that file|
-|--correlation|How closely a column follows the table's physical order, `pg_stats.correlation`, from -1 to 1, per column: `--correlation="orders.created_at=0.98"`. It decides an index scan's cost. Integers, timestamps and text, not foreign keys. See [Ordering a column](#ordering-a-column-like-the-table)|
+|--correlation|How closely a column follows the table's physical order, `pg_stats.correlation`, from -1 to 1, per column: `--correlation="orders.created_at=0.98"`. It decides an index scan's cost. Integers, decimals, floats, timestamps and text, not foreign keys. See [Ordering a column](#ordering-a-column-like-the-table)|
 |--min-generated-time|Generated timestamps will be after this date. Format is RFC3339. Will default to --max-generated-time - 1 year|
 |--max-generated-time|Generated timestamps will be before this date. Format is RFC3339. Will default to now()|
 
@@ -309,6 +309,7 @@ $ random-data-load run --engine=pg --database=shop --table=orders --rows=500000 
 
 - that share of the rows takes the value its position calls for and the others a random one, so the column's distribution does not move: common values from `--stat-file` or `--values-freq-map` keep their shares, and NULLs their fraction
 - a column holding few distinct values already reads as correlated in random order, since postgres counts equal values as being in order. The run works out how many ordered rows it takes, and says when a target cannot be reached
+- decimals keep their range: a `numeric(p,s)` stays below `10^(p-s)` with `s` digits, and a `float`, `double precision` or unconstrained `numeric` keeps the lopsided distribution the generator draws it from, zeros included
 - a unique column stays unique. Text columns shaped by their name (`city`, `email`) are drawn from a pool of values sorted in the column's collation, other text columns get the order written into the start of an identifier
 - positions are given out as bulks are written, so `--workers` does not shuffle them. Several columns of one table can be correlated at once
 - not foreign keys yet. On MySQL the rows are written in order, but InnoDB stores them in primary key order and the optimizer reads no correlation
