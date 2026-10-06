@@ -426,13 +426,15 @@ func (t *Table) skippeable(f Field) bool {
 	if !f.IsNullable && !f.HasDefaultValue {
 		return false
 	}
-	if f.HasDefaultValue && !f.DefaultIsSequence && t.isInAUniqueKey(f) {
+	if f.HasDefaultValue && !f.DefaultIsSequence && t.IsInAUniqueKey(f) {
 		return false
 	}
 	return true
 }
 
-func (t *Table) isInAUniqueKey(f Field) bool {
+// IsInAUniqueKey tells whether the column is part of a unique key, primary key
+// included.
+func (t *Table) IsInAUniqueKey(f Field) bool {
 	for _, key := range t.UniqueKeys {
 		if slices.ContainsFunc(key, func(s string) bool { return strings.EqualFold(s, f.ColumnName) }) {
 			return true

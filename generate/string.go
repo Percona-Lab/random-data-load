@@ -47,13 +47,22 @@ func (r *RandomString) IsQuotable() bool {
 	return true
 }
 
-func NewRandomString(name string, maxSize int64) *RandomString {
+// NewRandomString returns a value shaped after what the column's name suggests:
+// a name for a name column, an email for an email one.
+//
+// A column of a unique key gets a random identifier instead. The fakers draw
+// from small pools -- a few thousand full names, a few hundred first names --
+// so their values repeat within a few thousand rows, and the key would reject
+// the insert.
+func NewRandomString(name string, unique bool, maxSize int64) *RandomString {
 
 	name = strings.ToLower(name)
 
 	var fn func() string
 
 	switch {
+	case unique:
+		fn = gofakeit.ID
 	case emailRe.MatchString(name):
 		fn = gofakeit.Email
 	case firstNameRe.MatchString(name):
@@ -152,7 +161,7 @@ const fillerAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123
 // fit in the column is cut down to what does: the calibration pass has already
 // warned about the width it could not reach, and writing a value the column
 // refuses would fail the whole bulk.
-func NewFilledString(name string, length, maxLength int64) *RandomString {
+func NewFilledString(name string, unique bool, length, maxLength int64) *RandomString {
 	if maxLength > 0 && length > maxLength {
 		length = maxLength
 	}
@@ -160,7 +169,7 @@ func NewFilledString(name string, length, maxLength int64) *RandomString {
 		length = 0
 	}
 
-	value := NewRandomString(name, length).value
+	value := NewRandomString(name, unique, length).value
 
 	// The base value is counted in bytes, the column's limit in characters, so
 	// both are watched: a name holding an accent is two bytes and one

@@ -413,11 +413,12 @@ func (in *Insert) generateFieldsRow(fields []db.Field, insertValues []Getter) {
 			if maxSize > field.CharacterMaximumLength.Int64 {
 				maxSize = field.CharacterMaximumLength.Int64
 			}
+			unique := in.table.IsInAUniqueKey(field)
 			if length, filled := in.widthTarget.lengthFor(field.ColumnName); filled {
-				gw.Assign(NewFilledString(field.ColumnName, length, maxSize))
+				gw.Assign(NewFilledString(field.ColumnName, unique, length, maxSize))
 				break
 			}
-			gw.Assign(NewRandomString(field.ColumnName, maxSize))
+			gw.Assign(NewRandomString(field.ColumnName, unique, maxSize))
 		case "year":
 			// TODO: meh.
 			gw.Assign(NewRandomIntRange(int64(in.minGeneratedTime.Year()), int64(in.maxGeneratedTime.Year())))

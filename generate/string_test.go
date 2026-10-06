@@ -43,7 +43,7 @@ func TestTruncateRunes(t *testing.T) {
 // the first two bytes of a name, which used to end mid-rune.
 func TestNewRandomStringNarrowCountry(t *testing.T) {
 	for i := 0; i < 200; i++ {
-		got := NewRandomString("country", 2).String()
+		got := NewRandomString("country", false, 2).String()
 		if !utf8.ValidString(got) {
 			t.Fatalf("country column produced invalid utf8: % x", got)
 		}
@@ -59,7 +59,7 @@ func TestNewRandomStringStaysValid(t *testing.T) {
 	for _, column := range columns {
 		for _, max := range []int64{1, 2, 3, 8} {
 			for i := 0; i < 50; i++ {
-				got := NewRandomString(column, max).String()
+				got := NewRandomString(column, false, max).String()
 				if !utf8.ValidString(got) {
 					t.Fatalf("column %q at width %d produced invalid utf8: % x", column, max, got)
 				}
@@ -71,5 +71,18 @@ func TestNewRandomStringStaysValid(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A name column draws from a pool of a few thousand names, which repeat long
+// before a unique key can take as many rows as a run asks for.
+func TestNewRandomStringUniqueDoesNotRepeat(t *testing.T) {
+	seen := map[string]struct{}{}
+	for i := 0; i < 20000; i++ {
+		got := NewRandomString("mention_name", true, 255).String()
+		if _, repeated := seen[got]; repeated {
+			t.Fatalf("unique column produced %q twice in %d values", got, i)
+		}
+		seen[got] = struct{}{}
 	}
 }

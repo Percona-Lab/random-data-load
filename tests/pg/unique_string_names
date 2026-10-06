@@ -1,0 +1,8 @@
+CREATE TABLE t1 (
+	id integer primary key,
+	mention_name varchar(255) not null,
+	first_name varchar(255),
+	email varchar(255),
+	UNIQUE (mention_name),
+	UNIQUE (first_name, email)
+);

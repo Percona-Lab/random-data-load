@@ -404,6 +404,15 @@ func TestRun(t *testing.T) {
 		},
 
 		{
+			// The column names ask for a person's name, a few thousand of
+			// which already repeat. A unique key needs values that do not.
+			name:       "unique_string_names",
+			checkQuery: "select count(*) = 20000 and count(distinct mention_name) = 20000 from t1;",
+			engines:    []string{"pg", "mysql"},
+			cmds:       [][]string{[]string{"--rows=20000", "--table=t1"}},
+		},
+
+		{
 			name:       "identifiers_skip_fk_multicol",
 			checkQuery: "select count(*) = 100 from t1 join t2 on t1.id = t2.t1_id and t1.id2 = t2.t1_id2;",
 			inputQuery: "select a1.id, a1.id2 from t1 a1 join t2 a2 on a1.id = a2.t1_id;",
