@@ -42,6 +42,7 @@ func (postgres Postgres) GetFields(schema, tablename string) ([]Field, error) {
 		CASE WHEN is_identity='YES' THEN 'PRI' else '' END,
 		CASE WHEN identity_generation='ALWAYS' THEN true else false END,
 		column_default is not null,
+		coalesce(column_default like 'nextval(%', false),
 		CASE WHEN is_generated='ALWAYS' THEN true ELSE false END
 	FROM information_schema.columns
 	WHERE table_schema=$1 AND table_name=$2`
@@ -98,6 +99,7 @@ func (_ Postgres) makeScanRecipients(f *Field, columnType *string, cols []string
 		&f.ColumnKey,
 		&f.AutoIncrement,
 		&f.HasDefaultValue,
+		&f.DefaultIsSequence,
 		&f.IsGenerated,
 	}
 

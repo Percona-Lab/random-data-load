@@ -1,0 +1,11 @@
+CREATE TABLE t1 (
+	id integer auto_increment primary key,
+	c1 integer not null,
+	c2 varchar(30) not null default '',
+	c3 varchar(30) default '',
+	c4 integer not null default 0,
+	c5 varchar(30) not null default '',
+	UNIQUE (c2),
+	UNIQUE (c3),
+	UNIQUE (c4, c5)
+);

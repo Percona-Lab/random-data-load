@@ -40,8 +40,11 @@ type Field struct {
 	ColumnKey              string
 	SetEnumVals            []string
 	HasDefaultValue        bool
-	Skip                   bool
-	IsGenerated            bool
+	// DefaultIsSequence is set when the default draws from a sequence, a
+	// serial column on postgres: every row it fills gets a value of its own.
+	DefaultIsSequence bool
+	Skip              bool
+	IsGenerated       bool
 }
 
 func isSupportedType(fieldType string) bool {
@@ -322,8 +325,9 @@ func (t *Table) SkipBasedOnIdentifiers(identifiers map[string]struct{}) {
 	}
 	for i, field := range t.Fields {
 		_, ok := identifiers[field.ColumnName]
-		log.Debug().Str("field", field.ColumnName).Str("tablename", t.Name).Str("table schema", t.Schema).Str("func", "skipBasedOnIdentifiers").Bool("fieldSkippeable", field.skippeable()).Bool("foundInIdentifiers", ok).Bool("will be skipped", !ok && field.skippeable()).Msg("will field be skipped")
-		if !ok && field.skippeable() {
+		skippeable := t.skippeable(field)
+		log.Debug().Str("field", field.ColumnName).Str("tablename", t.Name).Str("table schema", t.Schema).Str("func", "skipBasedOnIdentifiers").Bool("fieldSkippeable", skippeable).Bool("foundInIdentifiers", ok).Bool("will be skipped", !ok && skippeable).Msg("will field be skipped")
+		if !ok && skippeable {
 			field.Skip = true
 			t.Fields[i] = field
 			continue
@@ -411,9 +415,28 @@ func (t *Table) IdentifyAndResolveSelfReferencingConstraintLoop() (*Table, error
 	return &copiedTable, nil
 }
 
-func (f *Field) skippeable() bool {
+// skippeable tells whether a column can be left out of the INSERT, for the
+// engine to fill with its default.
+//
+// A column of a unique key cannot when it has a default: every row would get
+// that same default, and the second insert would be rejected as a duplicate.
+// A sequence is the exception, it hands each row a value of its own. Without
+// a default the column gets NULL, which a unique key lets repeat.
+func (t *Table) skippeable(f Field) bool {
 	if !f.IsNullable && !f.HasDefaultValue {
 		return false
 	}
+	if f.HasDefaultValue && !f.DefaultIsSequence && t.isInAUniqueKey(f) {
+		return false
+	}
 	return true
+}
+
+func (t *Table) isInAUniqueKey(f Field) bool {
+	for _, key := range t.UniqueKeys {
+		if slices.ContainsFunc(key, func(s string) bool { return strings.EqualFold(s, f.ColumnName) }) {
+			return true
+		}
+	}
+	return false
 }

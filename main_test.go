@@ -393,6 +393,17 @@ func TestRun(t *testing.T) {
 		},
 
 		{
+			// A column the query does not use is left out of the INSERT so it
+			// takes its default. When it is part of a unique key, every row
+			// would get the same default and the second insert would collide.
+			name:       "identifiers_skip_unique_defaults",
+			checkQuery: "select count(*) = 100 and count(distinct c2) = 100 and count(distinct c3) = count(c3) and max(id) = 100 from t1;",
+			inputQuery: "select c1 from t1;",
+			engines:    []string{"pg", "mysql"},
+			cmds:       [][]string{[]string{"--rows=100", "--table=t1"}},
+		},
+
+		{
 			name:       "identifiers_skip_fk_multicol",
 			checkQuery: "select count(*) = 100 from t1 join t2 on t1.id = t2.t1_id and t1.id2 = t2.t1_id2;",
 			inputQuery: "select a1.id, a1.id2 from t1 a1 join t2 a2 on a1.id = a2.t1_id;",
