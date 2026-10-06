@@ -327,7 +327,7 @@ Rows  (given)
 Not shown: 189 within 0.0500 of their target, 12 with no target, 29 whose two sides measure different things. --all prints every figure.
 ```
 
-A correlation is held on its square, absolutely: that is the figure an index scan is costed on, so 0.95 against 1 is 0.0975 apart and outside the default 0.05, while -0.9 against 0.9 costs the same and is not. Postgres only.
+A correlation is held on its square, absolutely, with its sign kept: the square is the figure an index scan is costed on, so 0.95 against 1 is 0.0975 apart and outside the default 0.05. -0.9 against 0.9 is off as well: the scan would cost the same, but the table is written the other way round, and a partition or a BRIN range laid out along that column fills the other way too. Postgres only.
 
 ```
 Correlation  (--correlation)

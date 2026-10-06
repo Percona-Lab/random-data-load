@@ -76,9 +76,17 @@ func TestComparisonVerdict(t *testing.T) {
 			want:      "ok",
 		},
 		{
-			// the planner squares it, so a column read backwards costs the same
-			name:      "the sign of a correlation does not move its cost",
+			// the scan costs the same, but the table is not written the same
+			// way round: a partition or a BRIN range fills the other way
+			name:      "a correlation running the other way is a miss",
 			c:         comparison{figure: figureCorrelation, reported: -0.9, hasTarget: true, generated: 0.9, measured: true},
+			tolerance: 0.05,
+			want:      "OFF",
+		},
+		{
+			// on either side of 0 the squares are both close to it
+			name:      "near 0, the sign does not matter",
+			c:         comparison{figure: figureCorrelation, reported: 0.05, hasTarget: true, generated: -0.06, measured: true},
 			tolerance: 0.05,
 			want:      "ok",
 		},
