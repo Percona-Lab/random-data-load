@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,11 +20,13 @@ const (
 	figureDistinct    = "distinct values"
 	figureNullFrac    = "null fraction"
 	figureValueFreq   = "value frequency"
+	figureCorrelation = "correlation"
 )
 
 var figureOrder = []string{
 	figureRows, figurePages, figureWidth, figureTuples,
 	figureSelectivity, figureDistinct, figureNullFrac, figureValueFreq,
+	figureCorrelation,
 }
 
 // fractionFigures are the ones written as a share of a table rather than as a
@@ -97,6 +100,12 @@ func (c comparison) within(tolerance float64) bool {
 	if !c.hasTarget {
 		return true
 	}
+	// A correlation is held on its square, which is what an index scan is
+	// costed on, and absolutely: it is a figure between -1 and 1 whose 0 is
+	// as ordinary a target as any, and a share of it would mean nothing.
+	if c.figure == figureCorrelation {
+		return math.Abs(c.generated*c.generated-c.reported*c.reported) <= tolerance
+	}
 	// Nothing is a share of zero. A count asked for as zero has to come back
 	// as zero, and a fraction asked for as zero is met by anything small
 	// enough to round to it.
@@ -112,6 +121,9 @@ func (c comparison) within(tolerance float64) bool {
 }
 
 func (c comparison) delta() string {
+	if c.figure == figureCorrelation && c.hasTarget && c.measured {
+		return fmt.Sprintf("ρ²%+.3f", c.generated*c.generated-c.reported*c.reported)
+	}
 	if c.reported == 0 || !c.hasTarget || !c.measured {
 		return ""
 	}
@@ -133,6 +145,9 @@ func (c comparison) verdict(tolerance float64) string {
 }
 
 func (c comparison) format(v float64) string {
+	if c.figure == figureCorrelation {
+		return strconv.FormatFloat(v, 'f', 3, 64)
+	}
 	if !fractionFigures[c.figure] {
 		return strconv.FormatInt(int64(v), 10)
 	}

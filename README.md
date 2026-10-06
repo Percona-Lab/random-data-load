@@ -316,7 +316,7 @@ $ random-data-load run --engine=pg --database=shop --table=orders --rows=500000 
 - not foreign keys yet. On MySQL the rows are written in order, but InnoDB stores them in primary key order and the optimizer reads no correlation
 
 ## Checking a run against the target
-`verify` reads the filled database back and compares it with what was asked for. It takes the same inputs as the run: the target EXPLAIN (row and page counts, selectivities, distinct counts), `--stat-file` (null fractions, common value frequencies, row width) and `--rows`.
+`verify` reads the filled database back and compares it with what was asked for. It takes the same inputs as the run: the target EXPLAIN (row and page counts, selectivities, distinct counts), `--stat-file` (null fractions, common value frequencies, row width, correlations), `--correlation` and `--rows`.
 
 ```
 $ random-data-load verify --engine=pg --database=shop --query="..." plan.txt \
@@ -325,6 +325,14 @@ Rows  (given)
   public.inventory                             reported       400000   generated            0  -100.0%   OFF
 
 Not shown: 189 within 0.0500 of their target, 12 with no target, 29 whose two sides measure different things. --all prints every figure.
+```
+
+A correlation is held on its square, absolutely: that is the figure an index scan is costed on, so 0.95 against 1 is 0.0975 apart and outside the default 0.05, while -0.9 against 0.9 costs the same and is not. Postgres only.
+
+```
+Correlation  (--correlation)
+  public.bench.amount                          reported        0.600   generated       -0.000 ρ²-0.360   OFF
+  public.bench.city                            reported        0.800   generated        0.803 ρ²+0.005   ok
 ```
 
 Only figures outside `--tolerance` are printed, and `--all` prints every figure. `--strict` exits non-zero when any figure is `OFF`. `verify` collects statistics first, unless `--no-analyze` is given: `VACUUM ANALYZE` on postgres, so the visibility map an index-only scan is costed from is set too, and `ANALYZE TABLE` on MySQL.

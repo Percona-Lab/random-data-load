@@ -384,3 +384,9 @@ func (_ MySQL) SortStrings(schema, table, column string, values []string) ([]str
 	slices.Sort(sorted)
 	return sorted, nil
 }
+
+// Correlations has nothing to read: InnoDB keeps no figure of how ordered a
+// column is, and the optimizer reads none.
+func (_ MySQL) Correlations(schema, table string) (map[string]float64, error) {
+	return nil, errors.New("MySQL keeps no correlation: InnoDB stores a table in primary key order and the optimizer reads no such figure, so there is nothing to compare --correlation against")
+}

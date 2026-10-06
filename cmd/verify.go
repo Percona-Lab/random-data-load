@@ -34,13 +34,14 @@ type VerifyCmd struct {
 
 	File string `arg:"" optional:"" type:"path" help:"File holding the EXPLAIN of the reported side, the same one \"explain-stat\" reads. Its row counts, page counts, selectivities and distinct counts are what the generated tables are held against."`
 
-	Query    string               `help:"The query being reproduced. Its tables are the ones read back."`
-	Table    string               `help:"Table to read back. With --query, it restricts the check to that single table."`
-	Rows     generate.PerTableInt `name:"rows" help:"Row counts the tables were filled with, exactly as they were given to \"run\": --rows=\"1000;orders=500000\". Also fills in the sizes a plan cannot reveal on its own." default:""`
-	StatFile string               `name:"stat-file" help:"The statistics export the run was given. Its null_frac, most_common_freqs and avg_width are compared against what the generated table holds." type:"path"`
+	Query       string                 `help:"The query being reproduced. Its tables are the ones read back."`
+	Table       string                 `help:"Table to read back. With --query, it restricts the check to that single table."`
+	Rows        generate.PerTableInt   `name:"rows" help:"Row counts the tables were filled with, exactly as they were given to \"run\": --rows=\"1000;orders=500000\". Also fills in the sizes a plan cannot reveal on its own." default:""`
+	StatFile    string                 `name:"stat-file" help:"The statistics export the run was given. Its null_frac, most_common_freqs, avg_width and correlation are compared against what the generated table holds." type:"path"`
+	Correlation generate.PerTableFloat `name:"correlation" placeholder:"table.column=R" help:"The --correlation the run was given, exactly as it was: --correlation=\"orders.created_at=0.98\". It wins over --stat-file's. A correlation is held on its square, the figure an index scan is costed on. Postgres only." default:""`
 
 	MaxCommonVals int     `name:"max-common-vals" help:"Check only the first N most common values of each column from --stat-file. 0 checks them all." default:"5"`
-	Tolerance     float64 `name:"tolerance" help:"How far a generated figure may sit from the reported one before it is called out, as a fraction. 0.05 is 5%." default:"0.05"`
+	Tolerance     float64 `name:"tolerance" help:"How far a generated figure may sit from the reported one before it is called out, as a fraction. 0.05 is 5%. A correlation is held on its square instead, absolutely: 0.05 between the two squares." default:"0.05"`
 	Analyze       bool    `name:"analyze" negatable:"" help:"Collect statistics before reading the page and row counts back. A table filled a moment ago carries none, so the catalog would report nothing at all. Postgres gets VACUUM ANALYZE, which also sets the visibility map an index-only scan is costed from; mysql gets ANALYZE TABLE." default:"true"`
 	Strict        bool    `name:"strict" help:"Exit non-zero when a figure sits outside --tolerance, so a script can stop on it."`
 	All           bool    `name:"all" help:"Print every figure. By default only the ones outside --tolerance or not measured are, and the rest are counted."`
@@ -60,6 +61,10 @@ func (cmd *VerifyCmd) Run() error {
 		return err
 	}
 
+	if err := cmd.checkCorrelationFlag(); err != nil {
+		return err
+	}
+
 	targets, err := cmd.targets(plan, stats)
 	if err != nil {
 		return err
@@ -76,6 +81,19 @@ func (cmd *VerifyCmd) Run() error {
 	fmt.Print(report.render())
 	if cmd.Strict && report.off > 0 {
 		return errors.New(report.summary())
+	}
+	return nil
+}
+
+// checkCorrelationFlag refuses a --correlation naming no column, as run does.
+func (cmd *VerifyCmd) checkCorrelationFlag() error {
+	if _, bare := cmd.Correlation[""]; bare {
+		return errors.New(`--correlation names no column: a correlation belongs to one, written "table.column=0.98"`)
+	}
+	for _, key := range cmd.Correlation.Columns() {
+		if table, column, ok := strings.Cut(key, "."); !ok || table == "" || column == "" {
+			return errors.Errorf(`--correlation=%q names no column: a correlation is set per column, written "table.column=0.98"`, key)
+		}
 	}
 	return nil
 }
@@ -120,9 +138,29 @@ type verifyTarget struct {
 	selectivities []explain.Selectivity
 	distincts     []explain.Distinct
 	columns       []frequency.ColumnStats
+	correlations  []correlationTarget
 
 	unreadable string
 	skipped    []string
+}
+
+// correlationTarget is one column's correlation as the reported side gave it.
+type correlationTarget struct {
+	column   string
+	reported float64
+	source   string
+}
+
+// setCorrelation records a column's target, the last one given winning: the
+// export's comes first and --correlation after it.
+func (t *verifyTarget) setCorrelation(column string, reported float64, source string) {
+	for i, existing := range t.correlations {
+		if strings.EqualFold(existing.column, column) {
+			t.correlations[i] = correlationTarget{column: column, reported: reported, source: source}
+			return
+		}
+	}
+	t.correlations = append(t.correlations, correlationTarget{column: column, reported: reported, source: source})
 }
 
 // targets works out which tables to read back and what to ask each of them.
@@ -193,6 +231,17 @@ func (cmd *VerifyCmd) targets(plan *explain.Stats, stats []frequency.ColumnStats
 		for _, value := range cmd.commonValues(stat) {
 			target.predicate(stat.Attname, value)
 		}
+		if stat.Correlation != nil {
+			target.setCorrelation(stat.Attname, *stat.Correlation, "--stat-file")
+		}
+	}
+	for _, key := range cmd.Correlation.Columns() {
+		tableName, column, _ := strings.Cut(key, ".")
+		target, ok := byName[tableName]
+		if !ok || !target.want(column) {
+			continue
+		}
+		target.setCorrelation(target.table.FieldByName(column).ColumnName, cmd.Correlation[key], "--correlation")
 	}
 
 	// the row width the export describes, which is the sharper of the two: a
@@ -334,6 +383,12 @@ func (cmd *VerifyCmd) tableNames(plan *explain.Stats, stats []frequency.ColumnSt
 	// naming a table's expected row count is naming a table to look at
 	for _, name := range cmd.Rows.Tables() {
 		names[name] = struct{}{}
+	}
+	// and so is naming the correlation of one of its columns
+	for _, key := range cmd.Correlation.Columns() {
+		if name, _, ok := strings.Cut(key, "."); ok {
+			names[name] = struct{}{}
+		}
 	}
 	// --table narrows rather than adds, the same way it does on "run"
 	if cmd.Table != "" {
@@ -488,6 +543,48 @@ func (cmd *VerifyCmd) check(target *verifyTarget, report *verifyReport) {
 			}
 			report.add(c)
 		}
+	}
+
+	cmd.checkCorrelations(target, name, report)
+}
+
+// checkCorrelations holds each column's correlation, as the statistics just
+// collected measure it, against the one the reported side gave.
+//
+// A column run cannot write in order -- a foreign key, a type it has no
+// ordered generator for -- is printed and never failed on: the run was never
+// aimed at it.
+func (cmd *VerifyCmd) checkCorrelations(target *verifyTarget, name string, report *verifyReport) {
+	if len(target.correlations) == 0 {
+		return
+	}
+	measured, err := db.Correlations(target.table.Schema, target.table.Name)
+	if err != nil {
+		report.note(name + ": " + err.Error())
+		return
+	}
+	if !cmd.Analyze {
+		report.note(name + ": --no-analyze reads the correlations the last ANALYZE left, which may predate the rows being checked")
+	}
+
+	for _, ct := range target.correlations {
+		generated, ok := measured[strings.ToLower(ct.column)]
+		c := comparison{
+			subject: name + "." + ct.column, figure: figureCorrelation,
+			reported: ct.reported, hasTarget: true,
+			generated: generated,
+			measured:  ok, source: ct.source,
+		}
+		field := target.table.FieldByName(ct.column)
+		switch {
+		case isForeignKey(target.table, ct.column):
+			c.advisory = true
+			c.source += ": a foreign key's correlation is not reproduced yet"
+		case field != nil && !generate.CorrelatedTypeSupported(field.DataType):
+			c.advisory = true
+			c.source += fmt.Sprintf(": run has no ordered generator for a %s", field.DataType)
+		}
+		report.add(c)
 	}
 }
 

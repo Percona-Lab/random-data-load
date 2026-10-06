@@ -40,6 +40,7 @@ type Engine interface {
 	GetUniqueKeys(string, string) ([][]string, error)
 	RowNumberedSubquery([]Field, string, string) string
 	SortStrings(string, string, string, []string) ([]string, error)
+	Correlations(string, string) (map[string]float64, error)
 }
 
 var ErrFieldsNotFound = errors.New("fields not found")
@@ -140,6 +141,13 @@ func BinomialWhereClause(freqPercent float64) string {
 
 func ErrShouldRetryTx(err error) bool {
 	return engine.ErrShouldRetryTx(err)
+}
+
+// Correlations reads how closely each column of a table follows its physical
+// order, as the last ANALYZE measured it, keyed by lowered column name. A
+// column the engine keeps no correlation for is missing from the map.
+func Correlations(schema, table string) (map[string]float64, error) {
+	return engine.Correlations(schema, table)
 }
 
 // SortStrings puts values in the order a column of this table sorts them in.

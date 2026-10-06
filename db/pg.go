@@ -337,3 +337,24 @@ func (_ Postgres) SortStrings(schema, table, column string, values []string) ([]
 	}
 	return sorted, errors.Wrapf(rows.Err(), "cannot sort the values of %s.%s.%s", schema, table, column)
 }
+
+// Correlations reads pg_stats, which holds no correlation for a type postgres
+// cannot sort, nor for a table never analyzed.
+func (_ Postgres) Correlations(schema, table string) (map[string]float64, error) {
+	rows, err := DB.Query(`SELECT attname, correlation FROM pg_stats WHERE schemaname = $1 AND tablename = $2 AND correlation IS NOT NULL`, schema, table)
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot read the correlations of %s.%s", schema, table)
+	}
+	defer rows.Close()
+
+	correlations := map[string]float64{}
+	for rows.Next() {
+		var column string
+		var correlation float64
+		if err := rows.Scan(&column, &correlation); err != nil {
+			return nil, errors.Wrapf(err, "cannot read the correlations of %s.%s", schema, table)
+		}
+		correlations[strings.ToLower(column)] = correlation
+	}
+	return correlations, errors.Wrapf(rows.Err(), "cannot read the correlations of %s.%s", schema, table)
+}

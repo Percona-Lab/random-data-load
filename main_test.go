@@ -1038,7 +1038,7 @@ func TestRun(t *testing.T) {
 				end as ok from pg_stats where tablename = 't1' and attname in ('created_at', 'n', 'code', 'city', 'ref')) s;`,
 			engines: []string{"pg"},
 			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--null-freq=0", "--correlation=t1.created_at=1;t1.n=-0.9;t1.code=0.5;t1.city=0.8;t1.ref=0.7"}},
-			verify:  []string{"--table=t1", "--rows=50000"},
+			verify:  []string{"--table=t1", "--rows=50000", "--correlation=t1.created_at=1;t1.n=-0.9;t1.code=0.5;t1.city=0.8;t1.ref=0.7"},
 		},
 		{
 			name:       "correlation",
@@ -1060,7 +1060,7 @@ func TestRun(t *testing.T) {
 				AND (select abs(correlation + 0.5) < 0.05 from pg_stats where tablename = 't1' and attname = 'c3');`,
 			engines: []string{"pg"},
 			cmds:    [][]string{[]string{"--rows=100000", "--table=t1", "--stat-file=tests/pg/pg_stats.json", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"}},
-			verify:  []string{"--table=t1", "--rows=100000"},
+			verify:  []string{"--table=t1", "--rows=100000", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"},
 		},
 		// Decimals keep the range of their type while being written in order:
 		// an exact numeric below 10^(p-s), a double precision and an
@@ -1076,7 +1076,7 @@ func TestRun(t *testing.T) {
 				end as ok from pg_stats where tablename = 't1' and attname in ('price', 'ratio', 'score', 'weight')) s);`,
 			engines: []string{"pg"},
 			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--correlation=t1.price=1;t1.ratio=0.6;t1.score=-0.8;t1.weight=0.9"}},
-			verify:  []string{"--table=t1", "--rows=50000"},
+			verify:  []string{"--table=t1", "--rows=50000", "--correlation=t1.price=1;t1.ratio=0.6;t1.score=-0.8;t1.weight=0.9"},
 		},
 		{
 			name:       "correlation_decimal",
@@ -1288,5 +1288,24 @@ func TestExportStatCorrelationRoundTrip(t *testing.T) {
 		if got < want-tolerance || got > want+tolerance {
 			t.Errorf("%s regenerated at a correlation of %.4f, the source measured %.4f", column, got, source[column])
 		}
+	}
+
+	// verify holds the regenerated table against the same dump, correlations
+	// included, and calls out one it was never filled at
+	verify := []string{"verify", "--engine=pg", "--host=127.0.0.1", "--user=dockertest", "--password=dockertest", "--database=test", "--port=" + testsdb["pg"].port,
+		"--table=t1", "--rows=50000", "--stat-file=" + statFile, "--strict"}
+	out, err = exec.Command(toolExecutable, append(verify, "--all")...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("verify refused the table regenerated from the dump: %v, out: %s", err, out)
+	}
+	if !strings.Contains(string(out), "Correlation") || !strings.Contains(string(out), "t1.price") {
+		t.Errorf("verify printed no correlation for price: %s", out)
+	}
+	out, err = exec.Command(toolExecutable, append(verify, "--correlation=t1.note=0.9")...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("verify accepted note at a correlation of 0.9, which it was filled at random. out: %s", out)
+	}
+	if !strings.Contains(string(out), "public.t1.note") || !strings.Contains(string(out), "OFF") {
+		t.Errorf("verify failed without naming the correlation it missed: %s", out)
 	}
 }
