@@ -55,6 +55,21 @@ func (r *RandomString) IsQuotable() bool {
 // so their values repeat within a few thousand rows, and the key would reject
 // the insert.
 func NewRandomString(name string, unique bool, maxSize int64) *RandomString {
+	fn, _ := stringFaker(name, unique, maxSize)
+
+	s := truncateRunes(fn(), maxSize)
+	// quick and dirty fix to avoid breaking sql
+	// using ? placeholders would be better
+	s = strings.Replace(s, "'", "", -1)
+	return &RandomString{s}
+}
+
+// stringFaker picks what a text column is filled with, and reports whether
+// that is a free identifier rather than a value of a recognisable shape. An
+// identifier carries no meaning, so a column that has to come out in order can
+// have the order written into it; a name or an email cannot be made to sort
+// where it is wanted, and has to be drawn from values that already do.
+func stringFaker(name string, unique bool, maxSize int64) (func() string, bool) {
 
 	name = strings.ToLower(name)
 
@@ -62,7 +77,7 @@ func NewRandomString(name string, unique bool, maxSize int64) *RandomString {
 
 	switch {
 	case unique:
-		fn = gofakeit.ID
+		return gofakeit.ID, true
 	case emailRe.MatchString(name):
 		fn = gofakeit.Email
 	case firstNameRe.MatchString(name):
@@ -105,16 +120,9 @@ func NewRandomString(name string, unique bool, maxSize int64) *RandomString {
 	case language.MatchString(name):
 		fn = gofakeit.Language
 	default:
-		fn = func() string {
-			return gofakeit.ID()
-		}
+		return gofakeit.ID, true
 	}
-
-	s := truncateRunes(fn(), maxSize)
-	// quick and dirty fix to avoid breaking sql
-	// using ? placeholders would be better
-	s = strings.Replace(s, "'", "", -1)
-	return &RandomString{s}
+	return fn, false
 }
 
 // truncateRunes cuts a string down to max characters without splitting a

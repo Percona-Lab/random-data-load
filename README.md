@@ -172,6 +172,7 @@ Common options:
 |--values-freq-map|Inject arbitrary values at fixed frequencies. The format is "--values-freq-map=t1.c1=val1:0.75,val2:0.23;t1.c2=10:0.99" so that val1 will be on 75% of rows and val2 on 23% for column c1|
 |--query-param-freq|Insert the literals the `--query` compares a column to, on this fraction of the rows, so the query returns something. Defaults to 0: it is a selectivity nobody measured, so it is only applied when asked for, and it then overrides anything `--stat-file` says about those values. The run names the predicates nothing will match|
 |--stat-file|Scan a column statistics export and reuse its null_frac, most_common_vals and most_common_freqs instead of setting --null-freq and --values-freq-map by hand, and its avg_width instead of setting --target-bytes-per-row. Use the `export-stat` subcommand to get the command producing that file|
+|--correlation|How closely a column follows the table's physical order, `pg_stats.correlation`, from -1 to 1, per column: `--correlation="orders.created_at=0.98"`. It decides an index scan's cost. Integers, timestamps and text, not foreign keys. See [Ordering a column](#ordering-a-column-like-the-table)|
 |--min-generated-time|Generated timestamps will be after this date. Format is RFC3339. Will default to --max-generated-time - 1 year|
 |--max-generated-time|Generated timestamps will be before this date. Format is RFC3339. Will default to now()|
 
@@ -291,6 +292,26 @@ INF aiming orders at 44053 pages: 3600000 rows over 44053 pages is 96 bytes per 
 - both accept per-table values: `--target-bytes-per-row="97;order_items=24"`. A `--stat-file` that covers a table whole sets the width on its own
 
 The run measures a sample of generated rows, then pads or trims the free-text columns it generates (`char`, `varchar`, `text`, `blob`) to reach the target. Not every page count is reachable, and the run says which one it landed on. Sampled or pinned columns are never used as filler. Past about 2000 bytes per row, postgres moves the widest column into TOAST; the run warns and suggests `SET STORAGE PLAIN`. On MySQL the arithmetic is only approximate.
+
+## Ordering a column like the table
+Postgres costs an index scan between one page read per row (a column in random order) and one page read per page (a column in the table's physical order), interpolating on the square of `pg_stats.correlation`. Every generated column comes out at about 0, where a `created_at` usually sits near 1:
+
+```
+$ random-data-load run --engine=pg --database=shop --table=orders --rows=500000 --correlation="orders.created_at=1"
+```
+
+| `--correlation` | measured | `Index Scan using orders_created_at_idx` over two weeks of a year |
+|---|---|---|
+| (none) | -0.007 | cost=0.42..23577.56 |
+| 0.5 | 0.503 | cost=0.42..17553.95 |
+| 0.9 | 0.901 | cost=0.42..5172.72 |
+| 1 | 1.000 | cost=0.42..851.56 |
+
+- that share of the rows takes the value its position calls for and the others a random one, so the column's distribution does not move: common values from `--stat-file` or `--values-freq-map` keep their shares, and NULLs their fraction
+- a column holding few distinct values already reads as correlated in random order, since postgres counts equal values as being in order. The run works out how many ordered rows it takes, and says when a target cannot be reached
+- a unique column stays unique. Text columns shaped by their name (`city`, `email`) are drawn from a pool of values sorted in the column's collation, other text columns get the order written into the start of an identifier
+- positions are given out as bulks are written, so `--workers` does not shuffle them. Several columns of one table can be correlated at once
+- not foreign keys yet. On MySQL the rows are written in order, but InnoDB stores them in primary key order and the optimizer reads no correlation
 
 ## Checking a run against the target
 `verify` reads the filled database back and compares it with what was asked for. It takes the same inputs as the run: the target EXPLAIN (row and page counts, selectivities, distinct counts), `--stat-file` (null fractions, common value frequencies, row width) and `--rows`.

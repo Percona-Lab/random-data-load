@@ -1012,6 +1012,53 @@ func TestRun(t *testing.T) {
 			verify:     []string{"--rows=100;t1=100;t2=100"},
 		},
 
+		// Each column is written at the correlation it was asked for, as
+		// postgres measures it once the table is analyzed: a timestamp in
+		// order, an integer descending, a free identifier, a name-shaped
+		// value drawn from a sorted pool, and an identifier that has to stay
+		// unique while only partly in order.
+		{
+			name: "correlation",
+			checkQuery: `select count(*) = 5 and bool_and(ok) from (select case attname
+					when 'created_at' then correlation > 0.99
+					when 'n' then abs(correlation + 0.9) < 0.05
+					when 'code' then abs(correlation - 0.5) < 0.05
+					when 'city' then abs(correlation - 0.8) < 0.05
+					when 'ref' then abs(correlation - 0.7) < 0.05
+				end as ok from pg_stats where tablename = 't1' and attname in ('created_at', 'n', 'code', 'city', 'ref')) s;`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--null-freq=0", "--correlation=t1.created_at=1;t1.n=-0.9;t1.code=0.5;t1.city=0.8;t1.ref=0.7"}},
+			verify:  []string{"--table=t1", "--rows=50000"},
+		},
+		{
+			name:       "correlation",
+			checkQuery: "select count(*) = 5000 and count(distinct city) > 1 from t1;",
+			engines:    []string{"mysql"},
+			cmds:       [][]string{[]string{"--rows=5000", "--table=t1", "--correlation=t1.created_at=1;t1.n=0.5;t1.city=0.9"}},
+		},
+		// The common values of an export keep their shares when they are put
+		// in order, the one holding a quote included, and the columns padded
+		// to the export's row width still come out at their correlation.
+		{
+			name: "correlation_stats",
+			checkQuery: `select (select count(*) = 100000
+					AND (sum(CASE WHEN c1 = 42 THEN 1 ELSE 0 END) between 58500 and 62500)
+					AND (sum(CASE WHEN c2 = 'it''s quoted' THEN 1 ELSE 0 END) between 22800 and 26800)
+					from t1)
+				AND (select abs(correlation - 0.9) < 0.05 from pg_stats where tablename = 't1' and attname = 'c1')
+				AND (select abs(correlation - 0.7) < 0.05 from pg_stats where tablename = 't1' and attname = 'c2')
+				AND (select abs(correlation + 0.5) < 0.05 from pg_stats where tablename = 't1' and attname = 'c3');`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=100000", "--table=t1", "--stat-file=tests/pg/pg_stats.json", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"}},
+			verify:  []string{"--table=t1", "--rows=100000"},
+		},
+		{
+			name:      "correlation_fk",
+			engines:   []string{"pg"},
+			cmds:      [][]string{[]string{"--rows=100", "--table=t1"}, []string{"--rows=100", "--table=t2", "--correlation=t2.t1_id=1"}},
+			expectErr: "is a foreign key",
+		},
+
 		// A value pinned by hand that the query also filters on. The two used
 		// to be registered separately and drawn independently, so the
 		// selectivity asked for, 0.28, came out at 0.28 + 0.1*(1-0.28).

@@ -210,6 +210,7 @@ func (in *Insert) calibrate() error {
 	if err != nil {
 		return err
 	}
+	in.fillCorrelated(fields, values, true)
 	if len(values) == 0 {
 		return nil
 	}

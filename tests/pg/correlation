@@ -1,0 +1,8 @@
+CREATE TABLE t1 (
+	id serial primary key,
+	created_at timestamp not null,
+	n bigint,
+	code varchar(30),
+	city varchar(50),
+	ref varchar(40) unique
+);

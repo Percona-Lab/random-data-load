@@ -45,6 +45,7 @@ type RunCmd struct {
 	QueryParamsFreq   float64                                 `name:"query-param-freq" help:"Insert the --query's literals on this fraction of the rows, so it returns something. Off by default." default:"0"`
 	TargetBytesPerRow generate.PerTableFloat                  `name:"target-bytes-per-row" help:"Aim a table at an average row width in bytes, the plan's \"width=\": --target-bytes-per-row=\"97;order_items=24\"" default:""`
 	TargetRelpages    generate.PerTableFloat                  `name:"target-relpages" help:"Aim a table at a page count, what a sequential scan is costed from: --target-relpages=\"orders=8045\". Postgres only." default:""`
+	Correlation       generate.PerTableFloat                  `name:"correlation" placeholder:"table.column=R" help:"How closely a column follows the table's physical order, pg_stats.correlation, -1 to 1. It sets an index scan's cost: --correlation=\"orders.created_at=0.98\". Integers, timestamps and text." default:""`
 
 	SelfFKRoots generate.PerTableFloat `name:"self-fk-roots" placeholder:"F|table=F" help:"Share of a self-referencing table's rows that are roots, with a NULL parent. Defaults to --stat-file's null_frac, else 0.5: --self-fk-roots=\"categories=0.02\""`
 	SelfFKDepth generate.PerTableInt   `name:"self-fk-depth" placeholder:"N|table=N" help:"Levels of a self-referencing table's tree, roots included, each pointing at the one before. Defaults to 2: --self-fk-depth=\"employees=6\""`
@@ -217,6 +218,9 @@ func (cmd *RunCmd) Run() error {
 	}
 
 	if err := reportUnsupportedFields(tablesSorted); err != nil {
+		return err
+	}
+	if err := cmd.checkCorrelations(tablesSorted); err != nil {
 		return err
 	}
 
@@ -628,6 +632,9 @@ func (cmd *RunCmd) insert(table *db.Table, rows, tableRows int64, level *generat
 	ins := generate.New(table, cmd.ForeignKeyLinks, cmd.WorkersCount, cmd.MaxTextSize, cmd.UUIDVersion, colNullFreqs, &cmd.MinGeneratedTime, &cmd.MaxGeneratedTime)
 	ins.SetTargetBytesPerRow(cmd.rowWidthTarget(table, tableRows))
 	ins.SetSelfReferencingLevel(level)
+	if err := ins.SetCorrelations(cmd.correlationsFor(table), tableRows); err != nil {
+		return errors.Wrapf(err, "--correlation on %s", table.Name)
+	}
 
 	if !cmd.Quiet && !cmd.DryRun {
 		go startProgressBar(label, rows, ins.NotifyChan)
@@ -659,6 +666,78 @@ func startProgressBar(tablename string, total int64, c chan int64) {
 		writer.Print() //nolint
 	}
 	writer.Reset()
+}
+
+// checkCorrelations refuses a --correlation that cannot be reproduced, before
+// anything is written.
+//
+// A correlation belongs to a column, the way pg_stats keeps it, so a bare
+// number naming no column is refused rather than applied to every column of
+// every table: that is never what a reproduction wants.
+func (cmd *RunCmd) checkCorrelations(tables []*db.Table) error {
+	if len(cmd.Correlation) == 0 {
+		return nil
+	}
+	if _, bare := cmd.Correlation[""]; bare {
+		return errors.New(`--correlation names no column: a correlation belongs to one, written "table.column=0.98"`)
+	}
+
+	for _, key := range cmd.Correlation.Columns() {
+		tableName, columnName, ok := strings.Cut(key, ".")
+		if !ok || tableName == "" || columnName == "" {
+			return errors.Errorf(`--correlation=%q names no column: a correlation is set per column, written "table.column=0.98"`, key)
+		}
+		target := cmd.Correlation[key]
+		if target < -1 || target > 1 {
+			return errors.Errorf("--correlation for %s is %g, outside of -1 to 1", key, target)
+		}
+
+		var table *db.Table
+		for _, t := range tables {
+			if strings.EqualFold(t.Name, tableName) {
+				table = t
+				break
+			}
+		}
+		if table == nil {
+			return errors.Errorf("--correlation names %s, and %s is not a table this run fills", key, tableName)
+		}
+		i := slices.IndexFunc(table.Fields, func(f db.Field) bool { return strings.EqualFold(f.ColumnName, columnName) })
+		if i < 0 {
+			return errors.Errorf("--correlation names %s, and %s has no column %s", key, table.Name, columnName)
+		}
+		field := table.Fields[i]
+
+		switch {
+		case table.IsFieldInAnyConstraints(field):
+			return errors.Errorf("--correlation names %s.%s, which is a foreign key: its values are sampled from the parent rather than generated, and a foreign key's correlation is not reproduced yet", table.Name, field.ColumnName)
+		case !generate.CorrelatedTypeSupported(field.DataType):
+			return errors.Errorf("--correlation names %s.%s, a %s: a correlation is only reproduced on integers, timestamps and text", table.Name, field.ColumnName, field.DataType)
+		case !slices.ContainsFunc(table.FieldsToGenerate(), func(f db.Field) bool { return f.ColumnName == field.ColumnName }):
+			if field.Skip {
+				return errors.Errorf("--correlation names %s.%s, which this run leaves out because the --query does not read it. Add --no-skip-fields to generate it", table.Name, field.ColumnName)
+			}
+			return errors.Errorf("--correlation names %s.%s, which is filled by the database rather than generated: an identity or a generated column. A sequence already hands its values out in insert order", table.Name, field.ColumnName)
+		}
+	}
+
+	if cmd.DB.Engine == "mysql" {
+		log.Warn().Msg("--correlation sets the order rows are written in, and InnoDB stores a table in primary key order, so it only shows on disk when the primary key is an auto_increment one. The MySQL optimizer reads no correlation either way")
+	}
+	return nil
+}
+
+// correlationsFor returns the --correlation targets of one table's columns,
+// keyed by lowered column name.
+func (cmd *RunCmd) correlationsFor(table *db.Table) map[string]float64 {
+	targets := map[string]float64{}
+	for _, key := range cmd.Correlation.Columns() {
+		tableName, columnName, ok := strings.Cut(key, ".")
+		if ok && strings.EqualFold(tableName, table.Name) {
+			targets[strings.ToLower(columnName)] = cmd.Correlation[key]
+		}
+	}
+	return targets
 }
 
 // applyNullFreq spreads --null-freq out: the bare number becomes the fraction

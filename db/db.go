@@ -39,6 +39,7 @@ type Engine interface {
 	TableStorage(string, string) (Storage, error)
 	GetUniqueKeys(string, string) ([][]string, error)
 	RowNumberedSubquery([]Field, string, string) string
+	SortStrings(string, string, string, []string) ([]string, error)
 }
 
 var ErrFieldsNotFound = errors.New("fields not found")
@@ -139,6 +140,16 @@ func BinomialWhereClause(freqPercent float64) string {
 
 func ErrShouldRetryTx(err error) bool {
 	return engine.ErrShouldRetryTx(err)
+}
+
+// SortStrings puts values in the order a column of this table sorts them in.
+//
+// A text column's correlation is measured in its collation, which decides
+// whether "Zoe" comes before or after "adam", and reimplementing glibc's or
+// ICU's rules on this side would get some of it wrong. The database is asked
+// instead, once per column.
+func SortStrings(schema, table, column string, values []string) ([]string, error) {
+	return engine.SortStrings(schema, table, column, values)
 }
 
 // ValueTimeLayout is how a date read from a parent row has to be written back
