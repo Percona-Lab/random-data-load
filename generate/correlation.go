@@ -1,6 +1,7 @@
 package generate
 
 import (
+	"cmp"
 	"database/sql"
 	"fmt"
 	"math"
@@ -960,17 +961,39 @@ func PostgresCorrelation(keys []float64) float64 {
 	if n < 2 {
 		return 0
 	}
-	order := make([]int, n)
-	for i := range order {
-		order[i] = i
-	}
-	sort.Slice(order, func(a, b int) bool {
-		ka, kb := keys[order[a]], keys[order[b]]
-		if ka != kb {
-			return ka < kb
+
+	// A bucket sort rather than a comparison sort: the search runs this a
+	// dozen times per column over ANALYZE's 30,000 rows, and the keys are
+	// spread over a known range. Rows are dropped into their bucket in
+	// position order, so the ones holding equal values already sit by
+	// position, as postgres orders them, and only a bucket holding distinct
+	// values out of order is sorted.
+	lo, hi := slices.Min(keys), slices.Max(keys)
+	buckets := make([]int, n)
+	if hi > lo {
+		for i, k := range keys {
+			buckets[i] = min(int((k-lo)/(hi-lo)*float64(n)), n-1)
 		}
-		return order[a] < order[b]
-	})
+	}
+	starts := make([]int, n+1)
+	for _, b := range buckets {
+		starts[b+1]++
+	}
+	for b := 1; b <= n; b++ {
+		starts[b] += starts[b-1]
+	}
+	order := make([]int, n)
+	next := slices.Clone(starts[:n])
+	for i, b := range buckets {
+		order[next[b]] = i
+		next[b]++
+	}
+	byKey := func(a, b int) int { return cmp.Compare(keys[a], keys[b]) }
+	for b := 0; b < n; b++ {
+		if bucket := order[starts[b]:starts[b+1]]; !slices.IsSortedFunc(bucket, byKey) {
+			slices.SortStableFunc(bucket, byKey)
+		}
+	}
 
 	var xysum float64
 	for rank, position := range order {

@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -399,5 +400,64 @@ func BenchmarkCorrelatedColumnSetup(b *testing.B) {
 			b.Fatal(err)
 		}
 		c.fill([]*GetterWrapper{{}}, 0, true)
+	}
+}
+
+// sortedCorrelation is the formula with a plain comparison sort, which the
+// bucket sort has to agree with exactly.
+func sortedCorrelation(keys []float64) float64 {
+	n := len(keys)
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		ka, kb := keys[order[a]], keys[order[b]]
+		if ka != kb {
+			return ka < kb
+		}
+		return order[a] < order[b]
+	})
+	var xysum float64
+	for rank, position := range order {
+		xysum += float64(rank) * float64(position)
+	}
+	fn := float64(n)
+	xsum := (fn - 1) * fn / 2
+	x2sum := (fn - 1) * fn * (2*fn - 1) / 6
+	return (fn*xysum - xsum*xsum) / (fn*x2sum - xsum*xsum)
+}
+
+func TestPostgresCorrelationMatchesASort(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	shapes := map[string]func(i, n int) float64{
+		"distinct":   func(i, n int) float64 { return rng.Float64() },
+		"few values": func(i, n int) float64 { return float64(rng.Intn(3)) },
+		"one value":  func(i, n int) float64 { return 4 },
+		"ties among a range": func(i, n int) float64 {
+			if rng.Float64() < 0.4 {
+				return 0.25
+			}
+			return rng.Float64()
+		},
+		"partly ordered": func(i, n int) float64 {
+			if rng.Float64() < 0.7 {
+				return float64(i)
+			}
+			return rng.Float64() * float64(n)
+		},
+		"clustered": func(i, n int) float64 { return 1e-9*rng.Float64() + float64(rng.Intn(2))*1e6 },
+	}
+	for name, shape := range shapes {
+		for _, n := range []int{2, 3, 50, 5000} {
+			keys := make([]float64, n)
+			for i := range keys {
+				keys[i] = shape(i, n)
+			}
+			want := sortedCorrelation(keys)
+			if got := PostgresCorrelation(keys); got != want && !(math.IsNaN(got) && math.IsNaN(want)) {
+				t.Errorf("%s, %d rows: %v, a sort gives %v", name, n, got, want)
+			}
+		}
 	}
 }
