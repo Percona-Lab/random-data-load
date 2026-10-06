@@ -76,18 +76,18 @@ func TestExportStatSQL(t *testing.T) {
 		{
 			name: "only the figures the tool can reproduce are asked for",
 			cmd:  ExportStatCmd{Engine: "pg", Table: "orders", Schema: "public"},
-			want: []string{"null_frac", "avg_width", "most_common_vals", "most_common_freqs"},
+			want: []string{"null_frac", "avg_width", "correlation", "most_common_vals", "most_common_freqs"},
 			// pg_stats is wide, and the rest of it would be dead weight in a
 			// file meant to travel out of a production database
-			notWant: []string{"n_distinct", "histogram_bounds", "correlation", "*"},
+			notWant: []string{"n_distinct", "histogram_bounds", "*"},
 		},
 		{
 			// the arrays are the only thing --max-common-vals slices; a width
 			// is one number per column and is asked for whole
 			name:    "avg_width survives --max-common-vals",
 			cmd:     ExportStatCmd{Engine: "pg", Table: "orders", Schema: "public", MaxCommonVals: 5},
-			want:    []string{"null_frac, avg_width,"},
-			notWant: []string{"avg_width[1:"},
+			want:    []string{"null_frac, avg_width, correlation,"},
+			notWant: []string{"avg_width[1:", "correlation[1:"},
 		},
 	}
 

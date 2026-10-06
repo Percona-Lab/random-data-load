@@ -44,7 +44,7 @@ asking is: which statistic am I trying to move, and which flag moves it?
                            --target-relpages, --stat-file
   how often a value        --stat-file, --values-freq-map, --null-freq,
                            --query-param-freq
-  how ordered a column is  --correlation
+  how ordered a column is  --correlation, --stat-file
   how a key fans out       --default-relationship, --binomial, --sequential,
                            --normal, --pareto, --coin-flip-percent,
                            --normal-stddev, --normal-mean, --pareto-s,
@@ -161,6 +161,11 @@ of the rows takes the value its position calls for, the others a random one,
 so the column keeps the distribution it was given -- its common values
 included. Integers, decimals and floats, timestamps and text; not foreign keys
 yet, and the MySQL optimizer reads no correlation at all.
+
+--stat-file carries pg_stats.correlation for every column it dumps, and the
+run writes each column it can at the correlation measured, from 0.1 either
+way: below that a random order already lands on it. --correlation wins for
+the columns it names.
 
 
 How a key fans out

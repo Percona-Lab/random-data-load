@@ -50,13 +50,18 @@ type RunCmd struct {
 	SelfFKRoots generate.PerTableFloat `name:"self-fk-roots" placeholder:"F|table=F" help:"Share of a self-referencing table's rows that are roots, with a NULL parent. Defaults to --stat-file's null_frac, else 0.5: --self-fk-roots=\"categories=0.02\""`
 	SelfFKDepth generate.PerTableInt   `name:"self-fk-depth" placeholder:"N|table=N" help:"Levels of a self-referencing table's tree, roots included, each pointing at the one before. Defaults to 2: --self-fk-depth=\"employees=6\""`
 
-	StatFile string `name:"stat-file" help:"Replay a column statistics export: null_frac, most_common_vals, most_common_freqs, and avg_width as a row width. See the \"export-stat\" subcommand." type:"path"`
+	StatFile string `name:"stat-file" help:"Replay a column statistics export: null_frac, most_common_vals, most_common_freqs, avg_width as a row width, and correlation. See the \"export-stat\" subcommand." type:"path"`
 
 	// statBytesPerRow is the row width each table's dumped avg_width adds up
 	// to, filled in when --stat-file is read. Unexported so that kong leaves
 	// it alone: it is not a flag, it is what a flag would have had to be given
 	// by hand.
 	statBytesPerRow map[string]int64
+
+	// statCorrelations is the correlation the dump measured for the columns
+	// this run can write in order, keyed "table.column" lowered. --correlation
+	// wins over it.
+	statCorrelations map[string]float64
 
 	// stats is the --stat-file as it was read, for what it says about a
 	// table as a whole rather than about one column's values.
@@ -537,7 +542,64 @@ func (cmd *RunCmd) mergeStats(tables []*db.Table) error {
 	})
 
 	cmd.widthsFromStats(stats, tables)
+	cmd.correlationsFromStats(stats, tables)
 	return nil
+}
+
+// minStatCorrelation is the smallest correlation from a dump that is worth
+// writing a column in order for. An index scan is costed on its square, so
+// below 0.1 it moves the scan by less than 1% of the way between its two
+// bounds, and the random path already writes a column at about 0. Writing a
+// name-shaped column in order also draws it from a capped pool, which is not
+// worth paying for nothing.
+const minStatCorrelation = 0.1
+
+// correlationsFromStats takes the correlation the dump measured on each column
+// the run generates, as if it had been asked for with --correlation.
+//
+// A dump covers every column whatever its type, so a column that cannot be
+// written in order is passed over rather than refused: a foreign key, a type
+// with no ordered generator, a column the database fills itself or one the
+// --query leaves out.
+func (cmd *RunCmd) correlationsFromStats(stats []frequency.ColumnStats, tables []*db.Table) {
+	cmd.statCorrelations = map[string]float64{}
+
+	for _, cs := range stats {
+		if cs.Correlation == nil {
+			continue
+		}
+		correlation := *cs.Correlation
+		for _, table := range tables {
+			if !strings.EqualFold(table.Name, cs.Tablename) {
+				continue
+			}
+			if cs.Schemaname != "" && table.Schema != "" && !strings.EqualFold(table.Schema, cs.Schemaname) {
+				continue
+			}
+			field := table.FieldByName(cs.Attname)
+			if field == nil {
+				continue
+			}
+			key := strings.ToLower(table.Name + "." + field.ColumnName)
+			logger := log.Debug().Str("table", table.Name).Str("column", field.ColumnName).Float64("correlation", correlation)
+
+			switch {
+			case cmd.Correlation.IsSetForColumn(table.Name, field.ColumnName):
+				logger.Msg("--correlation names this column, not taking the dump's correlation")
+			case math.Abs(correlation) < minStatCorrelation:
+				logger.Msg("the dump's correlation is close enough to 0 that writing the column at random reproduces it")
+			case table.IsFieldInAnyConstraints(*field):
+				log.Info().Str("table", table.Name).Str("column", field.ColumnName).Float64("correlation", correlation).
+					Msgf("the dump measures %s.%s at a correlation of %.3f, and a foreign key's correlation is not reproduced yet", table.Name, field.ColumnName, correlation)
+			case !generate.CorrelatedTypeSupported(field.DataType):
+				logger.Str("type", field.DataType).Msg("no ordered generator for this type, leaving the dump's correlation alone")
+			case !slices.ContainsFunc(table.FieldsToGenerate(), func(f db.Field) bool { return f.ColumnName == field.ColumnName }):
+				logger.Msg("this run does not generate this column, leaving the dump's correlation alone")
+			default:
+				cmd.statCorrelations[key] = correlation
+			}
+		}
+	}
 }
 
 // widthsFromStats works out, per table, the row width the dump describes.
@@ -727,10 +789,16 @@ func (cmd *RunCmd) checkCorrelations(tables []*db.Table) error {
 	return nil
 }
 
-// correlationsFor returns the --correlation targets of one table's columns,
-// keyed by lowered column name.
+// correlationsFor returns the correlation targets of one table's columns,
+// keyed by lowered column name: the dump's, overridden by --correlation.
 func (cmd *RunCmd) correlationsFor(table *db.Table) map[string]float64 {
 	targets := map[string]float64{}
+	for key, correlation := range cmd.statCorrelations {
+		tableName, columnName, _ := strings.Cut(key, ".")
+		if strings.EqualFold(tableName, table.Name) {
+			targets[columnName] = correlation
+		}
+	}
 	for _, key := range cmd.Correlation.Columns() {
 		tableName, columnName, ok := strings.Cut(key, ".")
 		if ok && strings.EqualFold(tableName, table.Name) {

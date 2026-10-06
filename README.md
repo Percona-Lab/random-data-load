@@ -263,7 +263,7 @@ It will not guess a foreign key for:
 Conditions on either side of an OR are kept as separate single-column keys, never merged into a composite one: only one of them has to hold, so merging would demand more of the data than the query does.
 
 ## Reusing the data distribution of a real database
-Instead of setting `--null-freq` and `--values-freq-map` by hand, reuse what postgres has already measured in `pg_stats`. `export-stat` prints a read-only `psql` command that dumps `null_frac`, `most_common_vals`, `most_common_freqs` and `avg_width` for the tables and columns the `--query` uses:
+Instead of setting `--null-freq` and `--values-freq-map` by hand, reuse what postgres has already measured in `pg_stats`. `export-stat` prints a read-only `psql` command that dumps `null_frac`, `most_common_vals`, `most_common_freqs`, `avg_width` and `correlation` for the tables and columns the `--query` uses:
 
 ```
 random-data-load export-stat --engine=pg --database=shop --query="..."
@@ -271,11 +271,12 @@ random-data-load export-stat --engine=pg --database=shop --query="..."
 random-data-load run --engine=pg --database=shop --query="..." --rows=100000 --stat-file=pg_stats.json
 ```
 
-The run then reproduces each column's NULL share and most common values. For a table the dump covers whole, it also reproduces the row width.
+The run then reproduces each column's NULL share and most common values, and writes the columns it can in the order the dump measured (see [Ordering a column](#ordering-a-column-like-the-table)). For a table the dump covers whole, it also reproduces the row width.
 
 - `most_common_vals` holds real column values, so treat the dump as production data
 - foreign key columns keep their skew but not their values, because the source's parent ids do not exist here
-- explicit flags win over the dump: `--null-freq`, `--values-freq-map`, `--query-param-freq` and the width flags. `--query-param-freq` defaults to 0, so by default the dump alone decides a column's values
+- a correlation is taken for the columns the run can write in order, and only from 0.1 either way: below that the random order already lands on it. Foreign keys are named and left alone
+- explicit flags win over the dump: `--null-freq`, `--values-freq-map`, `--query-param-freq`, `--correlation` and the width flags. `--query-param-freq` defaults to 0, so by default the dump alone decides a column's values
 - `--max-common-vals` caps how many common values each column contributes
 - postgres only. MySQL has no comparable statistics, so set the frequencies by hand there
 
@@ -376,9 +377,9 @@ They will use an associated gofakeit generator, https://github.com/brianvoe/gofa
 |mediumint|0 ~ 0xFFFFFF|
 |int - integer|0 ~ 0xFFFFFFFF|
 |bigint|0 ~ 0xFFFFFFFFFFFFFFFF|
-|float|0 ~ 1e8|
-|decimal(m,n)|0 ~ 10^(m-n)|
-|double|0 ~ 1000|
+|float - real|0 ~ the binary precision: below 24 for a postgres real, 12 for a MySQL FLOAT. Mostly small values, and 0 on one row in precision|
+|decimal(m,n) - numeric(m,n)|0 ~ 10^(m-n)|
+|double|0 ~ the binary precision: below 53 for a postgres double precision, 22 for a MySQL DOUBLE, shaped like float|
 |char(n)|up to n random chars|
 |varchar(n)|up to n random chars|
 |date|between --min-generated-time and --max-generated-time|

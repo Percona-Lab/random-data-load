@@ -14,6 +14,7 @@ import (
 var postgresTypeMapping = map[string]string{
 	"numeric":                     "decimal",
 	"double precision":            "double",
+	"real":                        "float",
 	"character varying":           "varchar",
 	"character":                   "char",
 	"time with time zone":         "time",

@@ -114,7 +114,9 @@ func (cmd *ExportStatCmd) sql(tables, columns []string) string {
 	// width the plan's "width=" is built from, and the one the page count
 	// follows, so a dump covering every column of a table saves the caller
 	// working out a --target-bytes-per-row by hand.
-	b.WriteString("  FROM (SELECT schemaname, tablename, attname, null_frac, avg_width,\n")
+	// correlation is how ordered the column is on disk, which an index scan's
+	// cost is interpolated on. One number, holding nothing of the data.
+	b.WriteString("  FROM (SELECT schemaname, tablename, attname, null_frac, avg_width, correlation,\n")
 	// most_common_vals is an anyarray: it has no output function of its own,
 	// so it goes through text before it can be read as an array of values.
 	fmt.Fprintf(&b, "               (most_common_vals::text::text[])%s AS most_common_vals,\n", slice)
