@@ -125,7 +125,7 @@ func TestCorrelatedColumnReachesItsTarget(t *testing.T) {
 			c := newTestColumn(t, tc.dataType, tc.target, 50000, tc.unique, tc.freq)
 			keys := fillColumn(t, c, 1000)
 			got := PostgresCorrelation(keys)
-			t.Logf("correlation %.4f, asked for %.4f, ordered share %.4f", got, tc.target, c.orderedTied)
+			t.Logf("correlation %.4f, asked for %.4f, ordered share %.4f", got, tc.target, c.orderedShareFor(false))
 			if math.Abs(got-tc.target) > 0.03 {
 				t.Errorf("correlation %.4f, asked for %.4f", got, tc.target)
 			}
@@ -285,7 +285,7 @@ func TestCorrelatedDecimalReachesItsTarget(t *testing.T) {
 			c := newDecimalTestColumn(t, tc.dataType, tc.precision, tc.scale, tc.target, 50000, tc.freq)
 			keys := fillColumn(t, c, 1000)
 			got := PostgresCorrelation(keys)
-			t.Logf("correlation %.4f, asked for %.4f, ordered share %.4f", got, tc.target, c.orderedTied)
+			t.Logf("correlation %.4f, asked for %.4f, ordered share %.4f", got, tc.target, c.orderedShareFor(false))
 			if math.Abs(got-tc.target) > 0.03 {
 				t.Errorf("correlation %.4f, asked for %.4f", got, tc.target)
 			}
@@ -366,5 +366,38 @@ func TestCorrelatedDecimalKeepsCommonValues(t *testing.T) {
 	}
 	if got := float64(common) / 20000; math.Abs(got-0.4) > 0.01 {
 		t.Errorf("9.99 on %.3f of the rows, want 0.4", got)
+	}
+}
+
+// BenchmarkPostgresCorrelation is one step of the calibration search: a
+// sample of the size ANALYZE reads, a third of it tied on a few values.
+func BenchmarkPostgresCorrelation(b *testing.B) {
+	rng := rand.New(rand.NewSource(1))
+	keys := make([]float64, correlationSampleRows)
+	for i := range keys {
+		if rng.Float64() < 0.3 {
+			keys[i] = float64(rng.Intn(5))
+		} else {
+			keys[i] = rng.Float64()
+		}
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		PostgresCorrelation(keys)
+	}
+}
+
+// BenchmarkCorrelatedColumnSetup is what a column with common values costs
+// before its first row: building its pieces and finding its ordered share.
+func BenchmarkCorrelatedColumnSetup(b *testing.B) {
+	freq := frequency.Frequency{IndexValues: []string{"1", "2", "3", "4", "5"}, IndexFrequencies: []float64{0.4, 0.3, 0.2, 0.07, 0.03}}
+	minTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxTime := minTime.AddDate(1, 0, 0)
+	for b.Loop() {
+		c, err := newCorrelatedColumn(&db.Table{Name: "t"}, db.Field{ColumnName: "c", DataType: "int"}, 0.8, 100000, freq, 0, &minTime, &maxTime, 255)
+		if err != nil {
+			b.Fatal(err)
+		}
+		c.fill([]*GetterWrapper{{}}, 0, true)
 	}
 }

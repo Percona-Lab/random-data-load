@@ -137,8 +137,11 @@ type correlatedColumn struct {
 	// between equal values by position -- so it needs fewer of them than one
 	// whose every value is distinct, and padding a value to a row width makes
 	// every value distinct.
-	orderedTied     float64
-	orderedDistinct float64
+	//
+	// Each is searched for the first time it is needed, and most columns only
+	// ever need the first: only a text column aimed at a row width is padded.
+	orderedTied     orderedShare
+	orderedDistinct orderedShare
 
 	base correlationBase
 
@@ -282,24 +285,37 @@ func newCorrelatedColumn(table *db.Table, field db.Field, target float64, total 
 
 	c.normalize()
 	c.hasCommon = slices.ContainsFunc(c.pieces, func(p correlationPiece) bool { return p.common })
-	c.orderedDistinct = math.Abs(target)
-	c.orderedTied = c.orderedDistinct
-	if !c.unique {
-		if c.tieShare(true) > 1e-4 {
-			c.orderedTied = c.calibrateOrderedShare(true)
-		}
-		if c.tieShare(false) > 1e-4 {
-			c.orderedDistinct = c.calibrateOrderedShare(false)
-		}
-	}
 	if c.unique {
 		c.perm = newFeistel(total, rand.Uint64())
 	}
 
-	log.Info().Str("table", table.Name).Str("column", field.ColumnName).Float64("correlation", target).
-		Float64("orderedShare", c.orderedTied).Int("distinctPieces", len(c.pieces)).
-		Msgf("writing %s.%s at a correlation of %g with its physical order: %.3f of its rows in order, the others at random", table.Name, field.ColumnName, target, c.orderedTied)
 	return c, nil
+}
+
+// orderedShare is a share of rows to write in order, searched for once.
+type orderedShare struct {
+	once  sync.Once
+	value float64
+}
+
+// orderedShareFor is the share of rows to write in order, for values padded to
+// a row width or not. A column whose values hardly ever repeat needs no
+// search: the share is the correlation asked for.
+func (c *correlatedColumn) orderedShareFor(padded bool) float64 {
+	share := &c.orderedTied
+	if padded {
+		share = &c.orderedDistinct
+	}
+	share.once.Do(func() {
+		share.value = math.Abs(c.target)
+		if !c.unique && c.tieShare(!padded) > 1e-4 {
+			share.value = c.calibrateOrderedShare(!padded)
+		}
+		log.Info().Str("table", c.table).Str("column", c.field.ColumnName).Float64("correlation", c.target).
+			Float64("orderedShare", share.value).Int("distinctPieces", len(c.pieces)).Bool("padded", padded).
+			Msgf("writing %s.%s at a correlation of %g with its physical order: %.3f of its rows in order, the others at random", c.table, c.field.ColumnName, c.target, share.value)
+	})
+	return share.value
 }
 
 // numericPieces lays the common values of a numeric or a timestamp column out
@@ -590,7 +606,9 @@ func (c *correlatedColumn) calibrateOrderedShare(padless bool) float64 {
 				c.table, c.field.ColumnName, c.target, atLo, atHi)
 		return share
 	}
-	for range 30 {
+	// 14 halvings settle the share to within 0.0001, well inside the noise of
+	// a correlation ANALYZE measures on 30,000 rows
+	for range 14 {
 		mid := (lo + hi) / 2
 		if (measure(mid)-c.target)*(atHi-atLo) < 0 {
 			lo = mid
@@ -626,10 +644,7 @@ func (c *correlatedColumn) fill(rows []*GetterWrapper, padTo int64, preview bool
 	start, randomUsed := c.next, c.randomUsed
 	c.mutex.Unlock()
 
-	ordered := c.orderedTied
-	if padTo > 0 {
-		ordered = c.orderedDistinct
-	}
+	ordered := c.orderedShareFor(padTo > 0)
 
 	for i, row := range rows {
 		position := start + int64(i)
@@ -739,6 +754,9 @@ func (c *correlatedColumn) render(u float64, padTo int64) Getter {
 		// Rows padded to a width no longer share their value, so the padding
 		// starts with where the row falls among the ones that would have, or
 		// it would break their ties at random.
+		if padTo <= 0 {
+			return &RandomString{p.value}
+		}
 		return &RandomString{c.pad(p.value, encodeFine(frac), padTo)}
 	}
 }
@@ -892,13 +910,21 @@ func encodeFine(frac float64) string {
 	return encodeWith(correlationFineAlphabet, frac, correlationFineWidth)
 }
 
+// encodeWith counts in whole numbers: it runs once per row, and math.Pow and
+// math.Mod on floats cost more than everything else a row's value takes. The
+// widths used keep base^width far below what a float64 holds exactly.
 func encodeWith(alphabet string, at float64, width int) string {
-	base := float64(len(alphabet))
-	n := math.Floor(min(max(at, 0), math.Nextafter(1, 0)) * math.Pow(base, float64(width)))
+	base := uint64(len(alphabet))
+	steps := uint64(1)
+	for range width {
+		steps *= base
+	}
+	n := uint64(min(max(at, 0), math.Nextafter(1, 0)) * float64(steps))
+	n = min(n, steps-1)
 	out := make([]byte, width)
 	for i := width - 1; i >= 0; i-- {
-		out[i] = alphabet[int(math.Mod(n, base))]
-		n = math.Floor(n / base)
+		out[i] = alphabet[n%base]
+		n /= base
 	}
 	return string(out)
 }
