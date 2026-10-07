@@ -1,0 +1,6 @@
+CREATE TABLE t1 (
+	id int auto_increment primary key,
+	price decimal(10,2) not null,
+	ratio double not null,
+	weight float not null
+);

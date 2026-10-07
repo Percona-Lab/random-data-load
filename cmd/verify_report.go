@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,11 +20,13 @@ const (
 	figureDistinct    = "distinct values"
 	figureNullFrac    = "null fraction"
 	figureValueFreq   = "value frequency"
+	figureCorrelation = "correlation"
 )
 
 var figureOrder = []string{
 	figureRows, figurePages, figureWidth, figureTuples,
 	figureSelectivity, figureDistinct, figureNullFrac, figureValueFreq,
+	figureCorrelation,
 }
 
 // fractionFigures are the ones written as a share of a table rather than as a
@@ -97,6 +100,15 @@ func (c comparison) within(tolerance float64) bool {
 	if !c.hasTarget {
 		return true
 	}
+	// A correlation is held on its square, which is what an index scan is
+	// costed on, and absolutely: it is a figure between -1 and 1 whose 0 is
+	// as ordinary a target as any, and a share of it would mean nothing. The
+	// square keeps its sign: a scan costs the same either way, but a table
+	// written backwards is not the same table, and whatever is laid out along
+	// that column -- a partition, a BRIN range -- fills the other way round.
+	if c.figure == figureCorrelation {
+		return math.Abs(signedSquare(c.generated)-signedSquare(c.reported)) <= tolerance
+	}
 	// Nothing is a share of zero. A count asked for as zero has to come back
 	// as zero, and a fraction asked for as zero is met by anything small
 	// enough to round to it.
@@ -112,10 +124,18 @@ func (c comparison) within(tolerance float64) bool {
 }
 
 func (c comparison) delta() string {
+	if c.figure == figureCorrelation && c.hasTarget && c.measured {
+		return fmt.Sprintf("ρ²%+.3f", signedSquare(c.generated)-signedSquare(c.reported))
+	}
 	if c.reported == 0 || !c.hasTarget || !c.measured {
 		return ""
 	}
 	return fmt.Sprintf("%+.1f%%", 100*(c.generated-c.reported)/c.reported)
+}
+
+// signedSquare is a correlation squared, keeping which way it runs.
+func signedSquare(correlation float64) float64 {
+	return correlation * math.Abs(correlation)
 }
 
 func (c comparison) verdict(tolerance float64) string {
@@ -133,6 +153,9 @@ func (c comparison) verdict(tolerance float64) string {
 }
 
 func (c comparison) format(v float64) string {
+	if c.figure == figureCorrelation {
+		return strconv.FormatFloat(v, 'f', 3, 64)
+	}
 	if !fractionFigures[c.figure] {
 		return strconv.FormatInt(int64(v), 10)
 	}

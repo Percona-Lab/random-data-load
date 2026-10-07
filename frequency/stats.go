@@ -32,6 +32,12 @@ type ColumnStats struct {
 	// either can be absent.
 	MostCommonVals  []string  `json:"most_common_vals"`
 	MostCommonFreqs []float64 `json:"most_common_freqs"`
+
+	// Correlation is how closely the column follows the table's physical
+	// order, which an index scan is costed on. postgres leaves it NULL for a
+	// type it cannot sort, and a dump taken before this tool asked for it has
+	// none, so it is nil rather than 0 when it is not known.
+	Correlation *float64 `json:"correlation"`
 }
 
 // StoredWidth is what this column adds to a row of the table it was measured

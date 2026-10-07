@@ -147,3 +147,51 @@ func TestRowWidthTargetPrefersTheFlags(t *testing.T) {
 		t.Errorf("a run given no width at all aims at %d, want 0", got)
 	}
 }
+
+func correlated(table, name string, correlation float64) frequency.ColumnStats {
+	cs := column(table, name, 0, 0)
+	cs.Correlation = &correlation
+	return cs
+}
+
+// A dump covers every column whatever it is, so only the ones the run can
+// write in order take its correlation, and the others are passed over rather
+// than refused.
+func TestCorrelationsFromStats(t *testing.T) {
+	t1 := &db.Table{Schema: "public", Name: "t1", Fields: []db.Field{
+		{ColumnName: "created_at", DataType: "timestamp"},
+		{ColumnName: "price", DataType: "float"},
+		{ColumnName: "barely", DataType: "int"},
+		{ColumnName: "parent_id", DataType: "int"},
+		{ColumnName: "doc", DataType: "json"},
+		{ColumnName: "skipped", DataType: "int", Skip: true},
+		{ColumnName: "named", DataType: "int"},
+	}}
+	t1.Constraints = []*db.Constraint{{ColumnsName: []string{"parent_id"}}}
+
+	stats := []frequency.ColumnStats{
+		correlated("t1", "created_at", 0.98),
+		correlated("t1", "price", -0.7),
+		correlated("t1", "barely", 0.05),
+		correlated("t1", "parent_id", 0.99),
+		correlated("t1", "doc", 0.9),
+		correlated("t1", "skipped", 0.9),
+		correlated("t1", "named", 0.9),
+		column("t1", "unknown", 4, 0), // no correlation in the dump
+		correlated("t2", "created_at", 0.9),
+	}
+
+	cmd := RunCmd{Correlation: generate.PerTableFloat{"t1.named": 0.3}}
+	cmd.correlationsFromStats(stats, []*db.Table{t1})
+
+	want := map[string]float64{"created_at": 0.98, "price": -0.7, "named": 0.3}
+	got := cmd.correlationsFor(t1)
+	if len(got) != len(want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	for column, correlation := range want {
+		if got[column] != correlation {
+			t.Errorf("%s: got %v, want %v", column, got[column], correlation)
+		}
+	}
+}

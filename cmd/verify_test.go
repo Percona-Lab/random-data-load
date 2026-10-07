@@ -55,6 +55,42 @@ func TestComparisonVerdict(t *testing.T) {
 			want:      "OFF",
 		},
 		{
+			// held on the square an index scan is costed on: 0.95 and 1 are
+			// 0.0975 apart there, past a 0.05 tolerance
+			name:      "a correlation short of its square",
+			c:         comparison{figure: figureCorrelation, reported: 1, hasTarget: true, generated: 0.95, measured: true},
+			tolerance: 0.05,
+			want:      "OFF",
+		},
+		{
+			name:      "a correlation within its square",
+			c:         comparison{figure: figureCorrelation, reported: 1, hasTarget: true, generated: 0.98, measured: true},
+			tolerance: 0.05,
+			want:      "ok",
+		},
+		{
+			// a relative comparison would call anything off a target of 0
+			name:      "a correlation of zero is met by a small one",
+			c:         comparison{figure: figureCorrelation, reported: 0, hasTarget: true, generated: 0.08, measured: true},
+			tolerance: 0.05,
+			want:      "ok",
+		},
+		{
+			// the scan costs the same, but the table is not written the same
+			// way round: a partition or a BRIN range fills the other way
+			name:      "a correlation running the other way is a miss",
+			c:         comparison{figure: figureCorrelation, reported: -0.9, hasTarget: true, generated: 0.9, measured: true},
+			tolerance: 0.05,
+			want:      "OFF",
+		},
+		{
+			// on either side of 0 the squares are both close to it
+			name:      "near 0, the sign does not matter",
+			c:         comparison{figure: figureCorrelation, reported: 0.05, hasTarget: true, generated: -0.06, measured: true},
+			tolerance: 0.05,
+			want:      "ok",
+		},
+		{
 			name:      "an advisory line never fails",
 			c:         comparison{figure: figureWidth, reported: 21, hasTarget: true, generated: 97, measured: true, advisory: true},
 			tolerance: 0.05,

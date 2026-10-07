@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 
@@ -373,4 +374,19 @@ func (_ MySQL) GetUniqueKeys(schema, table string) ([][]string, error) {
 	GROUP BY INDEX_NAME`
 
 	return scanKeyColumns(query, schema, table)
+}
+
+// SortStrings sorts by byte. The optimizer reads no correlation, so the order
+// only has to be close enough for the rows to land near each other, and asking
+// the server would need JSON_TABLE, which 5.7 does not have.
+func (_ MySQL) SortStrings(schema, table, column string, values []string) ([]string, error) {
+	sorted := slices.Clone(values)
+	slices.Sort(sorted)
+	return sorted, nil
+}
+
+// Correlations has nothing to read: InnoDB keeps no figure of how ordered a
+// column is, and the optimizer reads none.
+func (_ MySQL) Correlations(schema, table string) (map[string]float64, error) {
+	return nil, errors.New("MySQL keeps no correlation: InnoDB stores a table in primary key order and the optimizer reads no such figure, so there is nothing to compare --correlation against")
 }

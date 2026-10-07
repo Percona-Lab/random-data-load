@@ -220,6 +220,16 @@ func TestRun(t *testing.T) {
 			cmds:       [][]string{[]string{"--rows=100", "--table=t1", "--min-generated-time=2015-07-02T00:00:00Z", "--max-generated-time=2020-09-08T00:00:00Z", "--null-freq=0"}},
 		},
 
+		// postgres reports a real as "real", which used to be mapped to nothing,
+		// so the column was left out of the INSERT and a NOT NULL one failed
+		// the run. A real holds 24 bits of precision, so it is drawn below 24.
+		{
+			name:       "real",
+			checkQuery: "select count(*) = 100 and count(c1) = 100 and count(c2) between 1 and 99 and min(c1) >= 0 and max(c1) < 24 from t1;",
+			engines:    []string{"pg"},
+			cmds:       [][]string{[]string{"--rows=100", "--table=t1"}},
+		},
+
 		{
 			name:       "fk_uniform",
 			checkQuery: "select count(*) = 100 from t1 join t2 on t1.id = t2.t1_id;",
@@ -1012,6 +1022,75 @@ func TestRun(t *testing.T) {
 			verify:     []string{"--rows=100;t1=100;t2=100"},
 		},
 
+		// Each column is written at the correlation it was asked for, as
+		// postgres measures it once the table is analyzed: a timestamp in
+		// order, an integer descending, a free identifier, a name-shaped
+		// value drawn from a sorted pool, and an identifier that has to stay
+		// unique while only partly in order.
+		{
+			name: "correlation",
+			checkQuery: `select count(*) = 5 and bool_and(ok) from (select case attname
+					when 'created_at' then correlation > 0.99
+					when 'n' then abs(correlation + 0.9) < 0.05
+					when 'code' then abs(correlation - 0.5) < 0.05
+					when 'city' then abs(correlation - 0.8) < 0.05
+					when 'ref' then abs(correlation - 0.7) < 0.05
+				end as ok from pg_stats where tablename = 't1' and attname in ('created_at', 'n', 'code', 'city', 'ref')) s;`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--null-freq=0", "--correlation=t1.created_at=1;t1.n=-0.9;t1.code=0.5;t1.city=0.8;t1.ref=0.7"}},
+			verify:  []string{"--table=t1", "--rows=50000", "--correlation=t1.created_at=1;t1.n=-0.9;t1.code=0.5;t1.city=0.8;t1.ref=0.7"},
+		},
+		{
+			name:       "correlation",
+			checkQuery: "select count(*) = 5000 and count(distinct city) > 1 from t1;",
+			engines:    []string{"mysql"},
+			cmds:       [][]string{[]string{"--rows=5000", "--table=t1", "--correlation=t1.created_at=1;t1.n=0.5;t1.city=0.9"}},
+		},
+		// The common values of an export keep their shares when they are put
+		// in order, the one holding a quote included, and the columns padded
+		// to the export's row width still come out at their correlation.
+		{
+			name: "correlation_stats",
+			checkQuery: `select (select count(*) = 100000
+					AND (sum(CASE WHEN c1 = 42 THEN 1 ELSE 0 END) between 58500 and 62500)
+					AND (sum(CASE WHEN c2 = 'it''s quoted' THEN 1 ELSE 0 END) between 22800 and 26800)
+					from t1)
+				AND (select abs(correlation - 0.9) < 0.05 from pg_stats where tablename = 't1' and attname = 'c1')
+				AND (select abs(correlation - 0.7) < 0.05 from pg_stats where tablename = 't1' and attname = 'c2')
+				AND (select abs(correlation + 0.5) < 0.05 from pg_stats where tablename = 't1' and attname = 'c3');`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=100000", "--table=t1", "--stat-file=tests/pg/pg_stats.json", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"}},
+			verify:  []string{"--table=t1", "--rows=100000", "--correlation=t1.c1=0.9;t1.c2=0.7;t1.c3=-0.5"},
+		},
+		// Decimals keep the range of their type while being written in order:
+		// an exact numeric below 10^(p-s), a double precision and an
+		// unconstrained numeric drawn the way the random path draws them.
+		{
+			name: "correlation_decimal",
+			checkQuery: `select (select count(*) = 50000 and max(price) < 100000000 and min(price) >= 0 and min(ratio) >= 0 and max(score) < 1 and min(weight) >= 0 and max(weight) < 24 from t1)
+				AND (select count(*) = 4 and bool_and(ok) from (select case attname
+					when 'price' then correlation > 0.99
+					when 'ratio' then abs(correlation - 0.6) < 0.05
+					when 'score' then abs(correlation + 0.8) < 0.05
+					when 'weight' then abs(correlation - 0.9) < 0.05
+				end as ok from pg_stats where tablename = 't1' and attname in ('price', 'ratio', 'score', 'weight')) s);`,
+			engines: []string{"pg"},
+			cmds:    [][]string{[]string{"--rows=50000", "--table=t1", "--correlation=t1.price=1;t1.ratio=0.6;t1.score=-0.8;t1.weight=0.9"}},
+			verify:  []string{"--table=t1", "--rows=50000", "--correlation=t1.price=1;t1.ratio=0.6;t1.score=-0.8;t1.weight=0.9"},
+		},
+		{
+			name:       "correlation_decimal",
+			checkQuery: "select count(*) = 5000 and max(price) < 100000000 and min(weight) >= 0 from t1;",
+			engines:    []string{"mysql"},
+			cmds:       [][]string{[]string{"--rows=5000", "--table=t1", "--correlation=t1.price=1;t1.ratio=0.5;t1.weight=0.9"}},
+		},
+		{
+			name:      "correlation_fk",
+			engines:   []string{"pg"},
+			cmds:      [][]string{[]string{"--rows=100", "--table=t1"}, []string{"--rows=100", "--table=t2", "--correlation=t2.t1_id=1"}},
+			expectErr: "is a foreign key",
+		},
+
 		// A value pinned by hand that the query also filters on. The two used
 		// to be registered separately and drawn independently, so the
 		// selectivity asked for, 0.28, came out at 0.28 + 0.1*(1-0.28).
@@ -1132,4 +1211,101 @@ func ddl(engine, name string) error {
 
 func keepDB() bool {
 	return os.Getenv("KEEP_DB") == "1"
+}
+
+// TestExportStatCorrelationRoundTrip exports the statistics of a table whose
+// columns sit in a known order, empties it, and fills it again from that
+// export alone: postgres has to measure the same correlations a second time.
+func TestExportStatCorrelationRoundTrip(t *testing.T) {
+	pg := testsdb["pg"].db
+	if err := ddl("pg", "reset"); err != nil {
+		t.Fatal(err)
+	}
+	setup := `CREATE TABLE t1 (id serial primary key, created_at timestamp not null, price real not null, note text not null);
+		INSERT INTO t1 (created_at, price, note)
+			SELECT '2026-01-01'::timestamp + g * interval '1 minute',
+				CASE WHEN random() < 0.6 THEN 50000 - g ELSE random() * 50000 END,
+				md5(random()::text)
+			FROM generate_series(1, 50000) g;
+		ANALYZE t1;`
+	if _, err := pg.Exec(setup); err != nil {
+		t.Fatalf("cannot fill the source table: %v", err)
+	}
+	source := map[string]float64{}
+	rows, err := pg.Query("select attname, correlation from pg_stats where tablename = 't1' and attname in ('created_at', 'price', 'note')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var name string
+		var correlation float64
+		if err := rows.Scan(&name, &correlation); err != nil {
+			t.Fatal(err)
+		}
+		source[name] = correlation
+	}
+	rows.Close()
+
+	out, err := exec.Command(toolExecutable, "export-stat", "--engine=pg", "--table=t1", "--sql-only").CombinedOutput()
+	if err != nil {
+		t.Fatalf("export-stat failed: %v, out: %s", err, out)
+	}
+	var dump string
+	if err := pg.QueryRow(string(out)).Scan(&dump); err != nil {
+		t.Fatalf("cannot run the exported query: %v\n%s", err, out)
+	}
+	if !strings.Contains(dump, `"correlation"`) {
+		t.Fatalf("the export carries no correlation: %s", dump)
+	}
+	statFile := t.TempDir() + "/pg_stats.json"
+	if err := os.WriteFile(statFile, []byte(dump), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := pg.Exec("TRUNCATE t1"); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--engine=pg", "--host=127.0.0.1", "--user=dockertest", "--password=dockertest", "--database=test", "--port=" + testsdb["pg"].port,
+		"--table=t1", "--rows=50000", "--stat-file=" + statFile}
+	if out, err := exec.Command(toolExecutable, args...).CombinedOutput(); err != nil {
+		t.Fatalf("run --stat-file failed: %v, out: %s", err, out)
+	}
+	if _, err := pg.Exec("ANALYZE t1"); err != nil {
+		t.Fatal(err)
+	}
+
+	for column, want := range source {
+		var got float64
+		if err := pg.QueryRow("select correlation from pg_stats where tablename = 't1' and attname = $1", column).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		// a column the dump measured near 0 is left to the random path
+		tolerance := 0.05
+		if want > -0.1 && want < 0.1 {
+			want, tolerance = 0, 0.1
+		}
+		t.Logf("%s: source %.4f, regenerated %.4f", column, source[column], got)
+		if got < want-tolerance || got > want+tolerance {
+			t.Errorf("%s regenerated at a correlation of %.4f, the source measured %.4f", column, got, source[column])
+		}
+	}
+
+	// verify holds the regenerated table against the same dump, correlations
+	// included, and calls out one it was never filled at
+	verify := []string{"verify", "--engine=pg", "--host=127.0.0.1", "--user=dockertest", "--password=dockertest", "--database=test", "--port=" + testsdb["pg"].port,
+		"--table=t1", "--rows=50000", "--stat-file=" + statFile, "--strict"}
+	out, err = exec.Command(toolExecutable, append(verify, "--all")...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("verify refused the table regenerated from the dump: %v, out: %s", err, out)
+	}
+	if !strings.Contains(string(out), "Correlation") || !strings.Contains(string(out), "t1.price") {
+		t.Errorf("verify printed no correlation for price: %s", out)
+	}
+	out, err = exec.Command(toolExecutable, append(verify, "--correlation=t1.note=0.9")...).CombinedOutput()
+	if err == nil {
+		t.Fatalf("verify accepted note at a correlation of 0.9, which it was filled at random. out: %s", out)
+	}
+	if !strings.Contains(string(out), "public.t1.note") || !strings.Contains(string(out), "OFF") {
+		t.Errorf("verify failed without naming the correlation it missed: %s", out)
+	}
 }

@@ -44,9 +44,13 @@ var fixedWidths = map[string]int64{
 	"bool": 1, "boolean": 1,
 	"tinyint": 1, "smallint": 2, "mediumint": 3, "year": 2,
 	"int": 4, "integer": 4, "date": 4,
-	"bigint": 8, "float": 8, "double": 8,
+	"bigint": 8, "double": 8,
 	"time": 8, "datetime": 8, "timestamp": 8,
 	"uuid": 16,
+	// a single-precision float on both engines: postgres' real, which is
+	// mapped to it, and mysql's FLOAT, which reports anything wider as a
+	// double
+	"float": 4,
 }
 
 // fillableTypes are the ones a target can grow or shrink. They are the types
@@ -210,6 +214,7 @@ func (in *Insert) calibrate() error {
 	if err != nil {
 		return err
 	}
+	in.fillCorrelated(fields, values, true)
 	if len(values) == 0 {
 		return nil
 	}

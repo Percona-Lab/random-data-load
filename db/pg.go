@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 )
@@ -14,6 +14,7 @@ import (
 var postgresTypeMapping = map[string]string{
 	"numeric":                     "decimal",
 	"double precision":            "double",
+	"real":                        "float",
 	"character varying":           "varchar",
 	"character":                   "char",
 	"time with time zone":         "time",
@@ -303,4 +304,57 @@ func (_ Postgres) GetUniqueKeys(schema, table string) ([][]string, error) {
 	GROUP BY i.indexrelid`
 
 	return scanKeyColumns(query, schema, table)
+}
+
+// SortStrings sorts in the column's own collation, which information_schema
+// only names when it is not the database's default.
+func (_ Postgres) SortStrings(schema, table, column string, values []string) ([]string, error) {
+	var collation sql.NullString
+	err := DB.QueryRow(`SELECT collation_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name=$3`,
+		schema, table, column).Scan(&collation)
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot read the collation of %s.%s.%s", schema, table, column)
+	}
+	collate := `"default"`
+	if collation.Valid && collation.String != "" {
+		collate = Postgres{}.Escape(collation.String)
+	}
+
+	query := fmt.Sprintf(`SELECT v FROM unnest($1::text[]) AS t(v) ORDER BY v COLLATE %s`, collate)
+	rows, err := DB.Query(query, pq.Array(values))
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot sort the values of %s.%s.%s, query: %s", schema, table, column, query)
+	}
+	defer rows.Close()
+
+	sorted := make([]string, 0, len(values))
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, errors.Wrapf(err, "cannot sort the values of %s.%s.%s", schema, table, column)
+		}
+		sorted = append(sorted, v)
+	}
+	return sorted, errors.Wrapf(rows.Err(), "cannot sort the values of %s.%s.%s", schema, table, column)
+}
+
+// Correlations reads pg_stats, which holds no correlation for a type postgres
+// cannot sort, nor for a table never analyzed.
+func (_ Postgres) Correlations(schema, table string) (map[string]float64, error) {
+	rows, err := DB.Query(`SELECT attname, correlation FROM pg_stats WHERE schemaname = $1 AND tablename = $2 AND correlation IS NOT NULL`, schema, table)
+	if err != nil {
+		return nil, errors.Wrapf(err, "cannot read the correlations of %s.%s", schema, table)
+	}
+	defer rows.Close()
+
+	correlations := map[string]float64{}
+	for rows.Next() {
+		var column string
+		var correlation float64
+		if err := rows.Scan(&column, &correlation); err != nil {
+			return nil, errors.Wrapf(err, "cannot read the correlations of %s.%s", schema, table)
+		}
+		correlations[strings.ToLower(column)] = correlation
+	}
+	return correlations, errors.Wrapf(rows.Err(), "cannot read the correlations of %s.%s", schema, table)
 }

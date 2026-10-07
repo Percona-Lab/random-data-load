@@ -172,6 +172,7 @@ Common options:
 |--values-freq-map|Inject arbitrary values at fixed frequencies. The format is "--values-freq-map=t1.c1=val1:0.75,val2:0.23;t1.c2=10:0.99" so that val1 will be on 75% of rows and val2 on 23% for column c1|
 |--query-param-freq|Insert the literals the `--query` compares a column to, on this fraction of the rows, so the query returns something. Defaults to 0: it is a selectivity nobody measured, so it is only applied when asked for, and it then overrides anything `--stat-file` says about those values. The run names the predicates nothing will match|
 |--stat-file|Scan a column statistics export and reuse its null_frac, most_common_vals and most_common_freqs instead of setting --null-freq and --values-freq-map by hand, and its avg_width instead of setting --target-bytes-per-row. Use the `export-stat` subcommand to get the command producing that file|
+|--correlation|How closely a column follows the table's physical order, `pg_stats.correlation`, from -1 to 1, per column: `--correlation="orders.created_at=0.98"`. It decides an index scan's cost. Integers, decimals, floats, timestamps and text, not foreign keys. See [Ordering a column](#ordering-a-column-like-the-table)|
 |--min-generated-time|Generated timestamps will be after this date. Format is RFC3339. Will default to --max-generated-time - 1 year|
 |--max-generated-time|Generated timestamps will be before this date. Format is RFC3339. Will default to now()|
 
@@ -262,7 +263,7 @@ It will not guess a foreign key for:
 Conditions on either side of an OR are kept as separate single-column keys, never merged into a composite one: only one of them has to hold, so merging would demand more of the data than the query does.
 
 ## Reusing the data distribution of a real database
-Instead of setting `--null-freq` and `--values-freq-map` by hand, reuse what postgres has already measured in `pg_stats`. `export-stat` prints a read-only `psql` command that dumps `null_frac`, `most_common_vals`, `most_common_freqs` and `avg_width` for the tables and columns the `--query` uses:
+Instead of setting `--null-freq` and `--values-freq-map` by hand, reuse what postgres has already measured in `pg_stats`. `export-stat` prints a read-only `psql` command that dumps `null_frac`, `most_common_vals`, `most_common_freqs`, `avg_width` and `correlation` for the tables and columns the `--query` uses:
 
 ```
 random-data-load export-stat --engine=pg --database=shop --query="..."
@@ -270,11 +271,12 @@ random-data-load export-stat --engine=pg --database=shop --query="..."
 random-data-load run --engine=pg --database=shop --query="..." --rows=100000 --stat-file=pg_stats.json
 ```
 
-The run then reproduces each column's NULL share and most common values. For a table the dump covers whole, it also reproduces the row width.
+The run then reproduces each column's NULL share and most common values, and writes the columns it can in the order the dump measured (see [Ordering a column](#ordering-a-column-like-the-table)). For a table the dump covers whole, it also reproduces the row width.
 
 - `most_common_vals` holds real column values, so treat the dump as production data
 - foreign key columns keep their skew but not their values, because the source's parent ids do not exist here
-- explicit flags win over the dump: `--null-freq`, `--values-freq-map`, `--query-param-freq` and the width flags. `--query-param-freq` defaults to 0, so by default the dump alone decides a column's values
+- a correlation is taken for the columns the run can write in order, and only from 0.1 either way: below that the random order already lands on it. Foreign keys are named and left alone
+- explicit flags win over the dump: `--null-freq`, `--values-freq-map`, `--query-param-freq`, `--correlation` and the width flags. `--query-param-freq` defaults to 0, so by default the dump alone decides a column's values
 - `--max-common-vals` caps how many common values each column contributes
 - postgres only. MySQL has no comparable statistics, so set the frequencies by hand there
 
@@ -292,8 +294,29 @@ INF aiming orders at 44053 pages: 3600000 rows over 44053 pages is 96 bytes per 
 
 The run measures a sample of generated rows, then pads or trims the free-text columns it generates (`char`, `varchar`, `text`, `blob`) to reach the target. Not every page count is reachable, and the run says which one it landed on. Sampled or pinned columns are never used as filler. Past about 2000 bytes per row, postgres moves the widest column into TOAST; the run warns and suggests `SET STORAGE PLAIN`. On MySQL the arithmetic is only approximate.
 
+## Ordering a column like the table
+Postgres costs an index scan between one page read per row (a column in random order) and one page read per page (a column in the table's physical order), interpolating on the square of `pg_stats.correlation`. Every generated column comes out at about 0, where a `created_at` usually sits near 1:
+
+```
+$ random-data-load run --engine=pg --database=shop --table=orders --rows=500000 --correlation="orders.created_at=1"
+```
+
+| `--correlation` | measured | `Index Scan using orders_created_at_idx` over two weeks of a year |
+|---|---|---|
+| (none) | -0.007 | cost=0.42..23577.56 |
+| 0.5 | 0.503 | cost=0.42..17553.95 |
+| 0.9 | 0.901 | cost=0.42..5172.72 |
+| 1 | 1.000 | cost=0.42..851.56 |
+
+- that share of the rows takes the value its position calls for and the others a random one, so the column's distribution does not move: common values from `--stat-file` or `--values-freq-map` keep their shares, and NULLs their fraction
+- a column holding few distinct values already reads as correlated in random order, since postgres counts equal values as being in order. The run works out how many ordered rows it takes, and says when a target cannot be reached
+- decimals keep their range: a `numeric(p,s)` stays below `10^(p-s)` with `s` digits, and a `float`, `double precision` or unconstrained `numeric` keeps the lopsided distribution the generator draws it from, zeros included
+- a unique column stays unique. Text columns shaped by their name (`city`, `email`) are drawn from a pool of values sorted in the column's collation, other text columns get the order written into the start of an identifier
+- positions are given out as bulks are written, so `--workers` does not shuffle them. Several columns of one table can be correlated at once
+- not foreign keys yet. On MySQL the rows are written in order, but InnoDB stores them in primary key order and the optimizer reads no correlation
+
 ## Checking a run against the target
-`verify` reads the filled database back and compares it with what was asked for. It takes the same inputs as the run: the target EXPLAIN (row and page counts, selectivities, distinct counts), `--stat-file` (null fractions, common value frequencies, row width) and `--rows`.
+`verify` reads the filled database back and compares it with what was asked for. It takes the same inputs as the run: the target EXPLAIN (row and page counts, selectivities, distinct counts), `--stat-file` (null fractions, common value frequencies, row width, correlations), `--correlation` and `--rows`.
 
 ```
 $ random-data-load verify --engine=pg --database=shop --query="..." plan.txt \
@@ -302,6 +325,14 @@ Rows  (given)
   public.inventory                             reported       400000   generated            0  -100.0%   OFF
 
 Not shown: 189 within 0.0500 of their target, 12 with no target, 29 whose two sides measure different things. --all prints every figure.
+```
+
+A correlation is held on its square, absolutely, with its sign kept: the square is the figure an index scan is costed on, so 0.95 against 1 is 0.0975 apart and outside the default 0.05. -0.9 against 0.9 is off as well: the scan would cost the same, but the table is written the other way round, and a partition or a BRIN range laid out along that column fills the other way too. Postgres only.
+
+```
+Correlation  (--correlation)
+  public.bench.amount                          reported        0.600   generated       -0.000 ρ²-0.360   OFF
+  public.bench.city                            reported        0.800   generated        0.803 ρ²+0.005   ok
 ```
 
 Only figures outside `--tolerance` are printed, and `--all` prints every figure. `--strict` exits non-zero when any figure is `OFF`. `verify` collects statistics first, unless `--no-analyze` is given: `VACUUM ANALYZE` on postgres, so the visibility map an index-only scan is costed from is set too, and `ANALYZE TABLE` on MySQL.
@@ -354,9 +385,9 @@ They will use an associated gofakeit generator, https://github.com/brianvoe/gofa
 |mediumint|0 ~ 0xFFFFFF|
 |int - integer|0 ~ 0xFFFFFFFF|
 |bigint|0 ~ 0xFFFFFFFFFFFFFFFF|
-|float|0 ~ 1e8|
-|decimal(m,n)|0 ~ 10^(m-n)|
-|double|0 ~ 1000|
+|float - real|0 ~ the binary precision: below 24 for a postgres real, 12 for a MySQL FLOAT. Mostly small values, and 0 on one row in precision|
+|decimal(m,n) - numeric(m,n)|0 ~ 10^(m-n)|
+|double|0 ~ the binary precision: below 53 for a postgres double precision, 22 for a MySQL DOUBLE, shaped like float|
 |char(n)|up to n random chars|
 |varchar(n)|up to n random chars|
 |date|between --min-generated-time and --max-generated-time|

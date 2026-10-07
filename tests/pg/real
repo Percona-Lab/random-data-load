@@ -1,0 +1,4 @@
+CREATE TABLE t1 (
+	c1 real not null,
+	c2 real
+);

@@ -32,6 +32,11 @@ type Insert struct {
 	widthTarget      *rowWidthTarget
 	rowsWanted       int64
 	selfLevel        *SelfReferencingLevel
+
+	// correlated holds the columns written in an order, keyed by their
+	// lowered name. They are left empty when a bulk is generated and filled
+	// when it is written, which is when its position is known.
+	correlated map[string]*correlatedColumn
 }
 
 type ForeignKeyLinks struct {
@@ -133,6 +138,63 @@ func (in *Insert) SetTargetBytesPerRow(bytes int64) {
 	in.widthTarget = &rowWidthTarget{bytesPerRow: bytes}
 }
 
+// SetCorrelations writes these columns in an order following the table's
+// physical one, at the correlation given for each, keyed by lowered column
+// name. tableRows is how many rows the table gets in all, over every pass
+// filling it: it is what a position is a fraction of.
+func (in *Insert) SetCorrelations(targets map[string]float64, tableRows int64) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	in.correlated = map[string]*correlatedColumn{}
+	for _, field := range in.table.FieldsToGenerate() {
+		target, ok := targets[strings.ToLower(field.ColumnName)]
+		if !ok {
+			continue
+		}
+		nullShare := 0.0
+		if field.IsNullable {
+			nullShare = frequency.DefaultNullFrequency
+			if freq, ok := in.frequencies[field.ColumnName]; ok {
+				nullShare = freq.Null
+			}
+		}
+		c, err := correlatedColumnFor(in.table, field, target, tableRows, in.frequencies[field.ColumnName], nullShare, in.minGeneratedTime, in.maxGeneratedTime, in.maxTextSize)
+		if err != nil {
+			return err
+		}
+		in.correlated[strings.ToLower(field.ColumnName)] = c
+	}
+	return nil
+}
+
+// fillCorrelated writes the correlated columns of a bulk about to be written,
+// and returns what moves their positions on once it is in. A preview fills
+// them as spread over the whole table and moves nothing.
+func (in *Insert) fillCorrelated(fields []db.Field, values []InsertValues, preview bool) func() {
+	if len(in.correlated) == 0 {
+		return func() {}
+	}
+	commits := []func(){}
+	for column, field := range fields {
+		c, ok := in.correlated[strings.ToLower(field.ColumnName)]
+		if !ok {
+			continue
+		}
+		rows := make([]*GetterWrapper, len(values))
+		for i := range values {
+			rows[i] = values[i][column].(*GetterWrapper)
+		}
+		padTo, _ := in.widthTarget.lengthFor(field.ColumnName)
+		commits = append(commits, c.fill(rows, padTo, preview))
+	}
+	return func() {
+		for _, commit := range commits {
+			commit()
+		}
+	}
+}
+
 // SetWriter lets you specify a custom writer. The default is Stdout.
 func (in *Insert) SetWriter(w io.Writer) {
 	in.writer = w
@@ -231,18 +293,13 @@ func (in *Insert) notify(n int64) {
 	}
 }
 
-// generate field and sample fields in parallel, since both operations are slow
-func (in *Insert) genQuery(count int64) (string, error) {
-
-	if count < 1 {
+// renderQuery writes a bulk out as one INSERT.
+func (in *Insert) renderQuery(fields []db.Field, values []InsertValues) (string, error) {
+	if len(values) == 0 {
 		return "", nil
 	}
 
-	fields, values, err := in.buildValues(count)
-	if err != nil {
-		return "", err
-	}
-
+	var err error
 	var insertQuery strings.Builder
 	_, err = insertQuery.WriteString(fmt.Sprintf(db.InsertTemplate(), //nolint
 		db.Escape(in.table.Schema),
@@ -272,7 +329,7 @@ func (in *Insert) genQuery(count int64) (string, error) {
 // buildValues fills count rows and hands back the columns they are for, in the
 // order the INSERT will list them.
 //
-// Split out of genQuery so that a row can be produced and looked at without
+// Split out of the rendering so that a row can be produced and looked at without
 // being written anywhere: measuring how wide a row comes out needs the values
 // themselves, generated and sampled exactly as a real bulk would be, and
 // nothing else about the statement.
@@ -289,7 +346,7 @@ func (in *Insert) buildValues(count int64) ([]db.Field, []InsertValues, error) {
 	log.Debug().Str("fieldsAsDefault", db.EscapedNamesListFromFields(fieldsAsDefault)).
 		Str("fieldsToGen", db.EscapedNamesListFromFields(fieldsToGen)).
 		Str("fieldsToSample", db.EscapedNamesListFromFields(fieldsToSample)).
-		Str("table", in.table.Name).Str("schema", in.table.Schema).Msg("genQuery init")
+		Str("table", in.table.Name).Str("schema", in.table.Schema).Msg("buildValues init")
 
 	// TODO obj pool ?
 	// full init of the 2 layer slice
@@ -358,7 +415,20 @@ func (in *Insert) insert(count int64, dryRun bool) (int64, error) {
 		return 0, nil
 	}
 
-	insertQuery, err := in.genQuery(count)
+	// generate field and sample fields in parallel, since both operations are slow
+	fields, values, err := in.buildValues(count)
+	if err != nil {
+		return 0, err
+	}
+
+	// The correlated columns are filled once this bulk holds the lock: the
+	// next bulk to be written is the one taking the next positions, whatever
+	// order the workers finished generating in.
+	in.insertMutex.Lock()
+	defer in.insertMutex.Unlock()
+	commit := in.fillCorrelated(fields, values, false)
+
+	insertQuery, err := in.renderQuery(fields, values)
 	if err != nil {
 		return 0, err
 	}
@@ -367,15 +437,15 @@ func (in *Insert) insert(count int64, dryRun bool) (int64, error) {
 		if _, err := in.writer.Write([]byte(insertQuery + "\n")); err != nil {
 			return 0, err
 		}
+		commit()
 		return count, nil
 	}
 
-	in.insertMutex.Lock()
-	defer in.insertMutex.Unlock()
 	res, err := db.DB.Exec(insertQuery)
 	if err != nil {
 		return 0, err
 	}
+	commit()
 	ra, _ := res.RowsAffected()
 	return ra, err
 }
@@ -383,6 +453,16 @@ func (in *Insert) insert(count int64, dryRun bool) (int64, error) {
 func (in *Insert) generateFieldsRow(fields []db.Field, insertValues []Getter) {
 	for colIndex := range insertValues {
 		field := fields[colIndex]
+		if _, correlated := in.correlated[strings.ToLower(field.ColumnName)]; correlated {
+			// filled when the bulk is written. Its NULLs are drawn now, and
+			// its common values are part of the order it is written in.
+			gw := &GetterWrapper{}
+			if in.frequencies.Null(field.ColumnName, field.IsNullable) {
+				gw.Elem = &Null{}
+			}
+			insertValues[colIndex] = gw
+			continue
+		}
 		gw := NewGetterWrapper(field.ColumnName, field.IsNullable, in.frequencies)
 		if gw.Elem != nil {
 			goto SKIP
